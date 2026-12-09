@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `cdylib`, in addition to `-C incremental=...` and probes), avoiding server
   IPC overhead and restoring direct compiler CPU and peak RSS accounting for
   binaries, test harnesses, and proc-macros.
+- `ci trim` now parses crate names from Rust 1.102+'s multi-segment incremental
+  cache directory names (`incremental/<crate>-<id>-<kind>/`) in addition to
+  `incremental/<crate>-<id>/`.
 
 ### Changed
 

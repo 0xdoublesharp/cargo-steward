@@ -251,7 +251,10 @@ pub fn v2_units(profile: &Path) -> Vec<Unit> {
         .collect()
 }
 
-/// Incremental caches, `incremental/<crate>-<id>/`, each removed whole.
+/// Incremental caches, `incremental/<crate>-<id>/` (or
+/// `incremental/<crate>-<id>-<kind>/` from Rust 1.102), each removed whole.
+/// Rust crate names never contain `-`, so the segment before the first `-` is
+/// always the crate name.
 pub fn incremental_units(profile: &Path) -> Vec<Unit> {
     scan::incremental_dirs(profile)
         .into_iter()
@@ -262,7 +265,7 @@ pub fn incremental_units(profile: &Path) -> Vec<Unit> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let package = name
-                .rsplit_once('-')
+                .split_once('-')
                 .map_or(name.as_str(), |(krate, _)| krate)
                 .to_owned();
             Unit {
@@ -477,5 +480,20 @@ mod tests {
         assert_eq!(units[0].crates, BTreeSet::from(["a_dep".to_owned()]));
         assert_eq!(units[1].package, "app");
         assert_eq!(fingerprint_dirs(&profile).len(), 2);
+    }
+
+    #[test]
+    fn incremental_units_parse_both_old_and_1102_directory_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("debug");
+        touch(&profile.join("incremental/my_lib-1abc/s-1/dep-graph.bin"));
+        touch(&profile.join("incremental/my_app-1eutqmzyc7k9f-main/s-1-final/dep-graph.bin"));
+
+        let mut names: Vec<String> = incremental_units(&profile)
+            .into_iter()
+            .map(|u| u.package)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["my_app", "my_lib"]);
     }
 }
