@@ -183,7 +183,7 @@ Cheapest to rebuild first. Every threshold is a [setting](#settings).
 | Superseded incremental sessions (`old_sessions`) | Older sessions of an incremental cache, which rustc never loads again | None |
 | Old-layout files: `deps/`, `.fingerprint/`, `build/<pkg>-<hash>/` (`legacy_layout`) | Once a profile also holds Cargo 1.100's layout and no older toolchain has built there for `legacy-idle` (3 days) | None |
 | A crate's incremental cache (`idle_incremental`) | Unused for `incremental-idle` (7 days) | That crate compiles from scratch once |
-| A Cargo 1.100-layout build unit (`idle_unit`) | Unused for `unit-idle` (14 days), and no unit used within that time was built from it | That unit rebuilds if needed again |
+| An idle build unit (`idle_unit`) | Unused for `unit-idle` (14 days), and no unit used within that time was built from it (in both Cargo 1.100 and legacy layouts; dormant legacy build dirs stay intact until `dir-idle`) | That unit rebuilds if needed again |
 | A whole build directory whose workspaces were all deleted (`orphaned`) | At once when each was a linked worktree that git has removed (`git worktree remove` or `prune`); otherwise once unused for `orphan-grace` (2 days) | Full rebuild |
 | A whole idle build directory (`idle`) | Unused for `dir-idle` (21 days) | Full rebuild |
 | Whole build directories, for space (`low_space`) | A disk has under `min-free` (50 GiB) free: until it has `target-free` (100 GiB), or until removals stop raising free space | Full rebuild |
@@ -243,7 +243,7 @@ leak-fix = true               # remove the object files each incremental compile
 auto-gc = false               # clean up in the background after builds (`setup` turns this on)
 gc-interval = "1h"            # at most this often, or sooner when a disk is low on space
 scan-roots = []               # directory trees searched for builds and interrupted deletions
-unit-idle = "14d"             # remove a Cargo 1.100-layout build unit unused this long
+unit-idle = "14d"             # remove a build unit unused this long (v2 and active legacy builds)
 incremental-idle = "7d"       # remove a crate's incremental cache unused this long
 legacy-idle = "3d"            # remove old-layout files once no old-layout build has run for this long
 dir-idle = "21d"              # remove a whole build directory unused this long
@@ -350,10 +350,13 @@ explicit count override and memory mode uses the logical CPU count.
 
 **Unit costs.** `stats` reads small `.cargo-steward-<hash>.json` observations
 alongside build output and prints the heaviest units first in text output.
-Execution includes an inner cache wrapper. When `inner-wrapper` is `sccache`,
-incremental compiles (`-C incremental=...`) and non-compiling probes run
-`rustc` directly so they skip `sccache` IPC and record direct compiler CPU
-and peak RSS. For cached/non-incremental compiles through a cache wrapper,
+Execution includes an inner cache wrapper. When `inner-wrapper` is `sccache`
+(or an `sccache-*` wrapper script), `CARGO_TARGET_DIR` and
+`CARGO_BUILD_TARGET_DIR` are stripped from its environment so per-worktree
+target paths don't break cross-worktree dependency cache hits, and
+non-cacheable invocations (`-C incremental=...`, `--test`, `--crate-type`
+`bin`/`proc-macro`/`dylib`/`cdylib`, and probes) run `rustc` directly so they
+skip `sccache` IPC and record direct compiler CPU and peak RSS. For cached/non-incremental compiles through a cache wrapper,
 CPU is left unrecorded and RSS is recorded only above `compile-memory-estimate`,
 which the cache's own client never reaches.
 Cloning output preserves estimates and resets checkout counters.
@@ -412,13 +415,13 @@ then run `mode: trim` before the cache is saved:
 
 ```yaml
 - uses: Swatinem/rust-cache@v2
-- uses: 0xdoublesharp/cargo-steward@v0.2.6
+- uses: 0xdoublesharp/cargo-steward@v0.2.7
   with:
     mode: start
 - run: cargo test --locked
   env:
     RUSTC_WRAPPER: cargo-steward
-- uses: 0xdoublesharp/cargo-steward@v0.2.6
+- uses: 0xdoublesharp/cargo-steward@v0.2.7
   with:
     mode: trim
     budget: 6GiB

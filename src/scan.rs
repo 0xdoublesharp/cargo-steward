@@ -606,16 +606,53 @@ pub fn superseded_sessions(cache: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// When an old-layout build last used this profile.
-pub fn legacy_last_used(profile: &Path) -> Option<SystemTime> {
+/// When a directory or any direct child inside it was last touched; `None`
+/// once the directory is gone.
+pub fn dir_last_used(dir: &Path) -> Option<SystemTime> {
+    let dir_time = touched(&fs::metadata(dir).ok()?);
+    Some(newest_in(dir).map_or(dir_time, |t| t.max(dir_time)))
+}
+
+/// Old-layout fingerprint directories (`.fingerprint/<package>-<hash>/`) and
+/// the newest use time across all of `.fingerprint/` in one pass.
+pub fn legacy_scan(profile: &Path) -> (Option<SystemTime>, Vec<Dated>) {
     let mut newest = None;
-    for unit in subdirs(&profile.join(".fingerprint")) {
-        let dir_time = fs::metadata(&unit).ok().map(|m| touched(&m));
-        for t in [dir_time, newest_in(&unit)].into_iter().flatten() {
-            newest = Some(newest.map_or(t, |n: SystemTime| n.max(t)));
+    let mut units = Vec::new();
+    for dir in subdirs(&profile.join(".fingerprint")) {
+        let Some(last_used) = dir_last_used(&dir) else {
+            continue;
+        };
+        newest = Some(newest.map_or(last_used, |n: SystemTime| n.max(last_used)));
+        if is_legacy_unit_dir(&dir) {
+            units.push(Dated {
+                path: dir,
+                last_used,
+            });
         }
     }
-    newest
+    (newest, units)
+}
+
+/// Old-layout units with their fingerprints read, matching [`v2_unit_nodes`].
+pub fn legacy_unit_nodes(profile: &Path) -> Vec<UnitNode> {
+    legacy_scan(profile)
+        .1
+        .into_iter()
+        .map(|unit| {
+            let (hashes, deps, readable) = fingerprint_links(&unit.path);
+            UnitNode {
+                unit,
+                hashes,
+                deps,
+                readable,
+            }
+        })
+        .collect()
+}
+
+/// When an old-layout build last used this profile.
+pub fn legacy_last_used(profile: &Path) -> Option<SystemTime> {
+    legacy_scan(profile).0
 }
 
 /// The old-layout files of a profile: `.fingerprint/`, `deps/`, and the

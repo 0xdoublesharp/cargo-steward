@@ -4,6 +4,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-09
+
+### Fixed
+
+- When invoking `sccache` (or an `sccache-*` wrapper script), the wrapper now
+  strips `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR` from the child
+  environment so per-worktree and per-project target directories no longer
+  invalidate cross-worktree Rust dependency cache hits.
+- Bypass `sccache` (and `sccache-*` wrappers) for all non-cacheable Rust
+  invocations (`--test` and `--crate-type` `bin`, `proc-macro`, `dylib`,
+  `cdylib`, in addition to `-C incremental=...` and probes), avoiding server
+  IPC overhead and restoring direct compiler CPU and peak RSS accounting for
+  binaries, test harnesses, and proc-macros.
+
+### Changed
+
+- `gc` now applies `unit-idle` cleanup to active legacy-layout (Cargo < 1.100)
+  build directories using the same fingerprint reachability graph and running-
+  executable protection as Cargo 1.100's layout, leaving completely dormant
+  legacy directories intact until `dir-idle`/`orphaned`/`low_space`.
+- `cargo steward skill` auto-detects `~/.agents/skills` alongside `~/.claude`
+  and `~/.codex`.
+- `cargo steward stats` accepts an optional positional build directory path
+  (in addition to `--target-dir`) and explains when no units are recorded yet.
+
 ## [0.2.6] - 2026-11-21
 
 ### Fixed

@@ -166,6 +166,8 @@ pub struct BuildDir {
 pub struct ProfileScan {
     /// When an old-layout build last used the profile.
     pub legacy_last_used: Option<SystemTime>,
+    /// Old-layout unit fingerprint directories (`.fingerprint/<pkg>-<hash>/`).
+    pub legacy_units: Vec<Dated>,
     /// New-layout units ([`scan::v2_units`]).
     pub units: Vec<Dated>,
     /// Incremental caches ([`scan::incremental_dirs`]).
@@ -174,11 +176,14 @@ pub struct ProfileScan {
 
 impl ProfileScan {
     pub fn read(profile: &Profile) -> ProfileScan {
+        let (legacy_last_used, legacy_units) = if profile.legacy {
+            scan::legacy_scan(&profile.path)
+        } else {
+            (None, Vec::new())
+        };
         ProfileScan {
-            legacy_last_used: profile
-                .legacy
-                .then(|| scan::legacy_last_used(&profile.path))
-                .flatten(),
+            legacy_last_used,
+            legacy_units,
             units: if profile.v2 {
                 scan::v2_units(&profile.path)
             } else {
@@ -783,15 +788,19 @@ fn clean_dir(dir: &BuildDir, sweep: Sweep) -> (Cleanup, bool) {
     let scanned = dir.scanned();
     // Which units builds still need is only worth working out (it reads
     // every fingerprint) when some unit is idle enough to go.
-    let idle_unit = scanned
-        .iter()
-        .flat_map(|(_, scan)| &scan.units)
-        .any(|unit| {
+    let idle_unit = scanned.iter().any(|(_, scan)| {
+        scan.units.iter().any(|unit| {
             let last_used = saved
                 .get(&unit.path.join("fingerprint"))
                 .map_or(unit.last_used, |t| unit.last_used.max(*t));
             sweep.now.duration_since(last_used).unwrap_or_default() >= sweep.policy.unit_idle
-        });
+        }) || scan.legacy_units.iter().any(|unit| {
+            let last_used = saved
+                .get(&unit.path)
+                .map_or(unit.last_used, |t| unit.last_used.max(*t));
+            sweep.now.duration_since(last_used).unwrap_or_default() >= sweep.policy.unit_idle
+        })
+    });
     let live = if dir.pinned {
         None
     } else if idle_unit {
@@ -813,10 +822,11 @@ fn clean_dir(dir: &BuildDir, sweep: Sweep) -> (Cleanup, bool) {
     (out, false)
 }
 
-/// The new-layout units of a build directory that builds still need: those
-/// used within `unit-idle`, and every unit they were built from, followed
-/// through cargo's fingerprints across all of the directory's profiles
-/// (with `--target`, build scripts and proc macros live in the host's).
+/// The build units (both Cargo 1.100 v2 and legacy layout) that builds still
+/// need, keyed by their fingerprint directory: those used within `unit-idle`,
+/// and every unit they were built from, followed through cargo's fingerprints
+/// across all of the directory's profiles (with `--target`, build scripts and
+/// proc macros live in the host's).
 ///
 /// A unit's own times only change when it's rebuilt: reading its outputs
 /// doesn't move them (APFS, and `noatime` mounts, keep a file's access time
@@ -834,20 +844,32 @@ fn live_units(
     saved: &BTreeMap<PathBuf, SystemTime>,
     sweep: Sweep,
 ) -> Option<BTreeSet<PathBuf>> {
-    let nodes: Vec<scan::UnitNode> = profiles
-        .iter()
-        .filter(|p| p.v2)
-        .flat_map(|p| scan::v2_unit_nodes(&p.path))
-        .collect();
+    let mut nodes: Vec<(PathBuf, scan::UnitNode)> = Vec::new();
+    for profile in profiles {
+        if profile.v2 {
+            nodes.extend(
+                scan::v2_unit_nodes(&profile.path)
+                    .into_iter()
+                    .map(|node| (node.unit.path.join("fingerprint"), node)),
+            );
+        }
+        if profile.legacy {
+            nodes.extend(
+                scan::legacy_unit_nodes(&profile.path)
+                    .into_iter()
+                    .map(|node| (node.unit.path.clone(), node)),
+            );
+        }
+    }
     let mut by_hash: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-    for (i, node) in nodes.iter().enumerate() {
+    for (i, (_, node)) in nodes.iter().enumerate() {
         for &hash in &node.hashes {
             by_hash.entry(hash).or_default().push(i);
         }
     }
-    let recent = |node: &scan::UnitNode| {
+    let recent = |(fp, node): &(PathBuf, scan::UnitNode)| {
         let last_used = saved
-            .get(&node.unit.path.join("fingerprint"))
+            .get(fp)
             .map_or(node.unit.last_used, |t| node.unit.last_used.max(*t));
         sweep.now.duration_since(last_used).unwrap_or_default() < sweep.policy.unit_idle
     };
@@ -857,10 +879,10 @@ fn live_units(
         if std::mem::replace(&mut live[i], true) {
             continue;
         }
-        if !nodes[i].readable {
+        if !nodes[i].1.readable {
             return None;
         }
-        for dep in &nodes[i].deps {
+        for dep in &nodes[i].1.deps {
             stack.extend(by_hash.get(dep).into_iter().flatten().copied());
         }
     }
@@ -869,7 +891,7 @@ fn live_units(
             .into_iter()
             .zip(live)
             .filter(|(_, live)| *live)
-            .map(|(node, _)| node.unit.path)
+            .map(|((fp, _), _)| fp)
             .collect(),
     )
 }
@@ -948,11 +970,13 @@ fn clean_profile(
             .max(saved_under(saved, &profile.path.join(".fingerprint")))
             .is_none_or(|t| idle(t, policy.legacy_idle))
     };
+    let mut swept_legacy_layout = false;
     if profile.legacy
         && profile.v2
         && legacy_idle(scan.legacy_last_used)
         && (!sweep.apply || legacy_idle(scan::legacy_last_used(&profile.path)))
     {
+        swept_legacy_layout = true;
         for path in scan::legacy_paths(&profile.path) {
             remove_dir(
                 Kind::LegacyLayout,
@@ -967,9 +991,10 @@ fn clean_profile(
     }
     if let Some(live) = live {
         for unit in &scan.units {
-            let saved = saved.get(&unit.path.join("fingerprint"));
+            let fp = unit.path.join("fingerprint");
+            let saved = saved.get(&fp);
             let with_saved = |t: SystemTime| saved.map_or(t, |s| t.max(*s));
-            if !idle(with_saved(unit.last_used), policy.unit_idle) || live.contains(&unit.path) {
+            if !idle(with_saved(unit.last_used), policy.unit_idle) || live.contains(&fp) {
                 continue;
             }
             let Some(now_used) = scan::unit_last_used(&unit.path).map(with_saved) else {
@@ -981,6 +1006,40 @@ fn clean_profile(
                     last_used: now_used,
                 };
                 remove_dated(Kind::IdleUnit, &unit, root, sweep, &mut out);
+            }
+        }
+        // Prune stale old-layout units only while the build directory still has
+        // live units; a completely dormant build dir is left intact until
+        // `dir-idle` / `orphaned` / `low_space` removes it whole.
+        let has_idle_legacy = !swept_legacy_layout
+            && profile.legacy
+            && !live.is_empty()
+            && scan.legacy_units.iter().any(|unit| {
+                let with_saved = saved
+                    .get(&unit.path)
+                    .map_or(unit.last_used, |s| unit.last_used.max(*s));
+                idle(with_saved, policy.unit_idle) && !live.contains(&unit.path)
+            });
+        if has_idle_legacy {
+            for unit in crate::ci::units::legacy_units(&profile.path) {
+                let Some(fp) = &unit.fingerprint else {
+                    continue;
+                };
+                if live.contains(fp) {
+                    continue;
+                }
+                let saved_t = saved.get(fp);
+                let with_saved = |t: SystemTime| saved_t.map_or(t, |s| t.max(*s));
+                if !idle(with_saved(unit.last_used), policy.unit_idle) {
+                    continue;
+                }
+                let Some(now_used) = scan::dir_last_used(fp).map(with_saved) else {
+                    continue;
+                };
+                if !idle(now_used, policy.unit_idle) {
+                    continue;
+                }
+                remove_legacy_unit(&unit, fp, now_used, root, sweep, &mut out);
             }
         }
     }
@@ -1076,6 +1135,84 @@ fn remove_dated(
 ) -> Removal {
     let note = format!("unused for {}", fsutil::ago(item.last_used));
     remove_dir(kind, &item.path, note, None, trash, sweep, out)
+}
+
+/// Removes one old-layout build unit (fingerprint directory first, then its
+/// `build/<pkg>-<hash>/` and `deps/`/`examples/` outputs) unless a running
+/// process was started from it or an uplifted copy of its executable.
+fn remove_legacy_unit(
+    unit: &crate::ci::units::Unit,
+    fp: &Path,
+    last_used: SystemTime,
+    trash: &Path,
+    sweep: Sweep,
+    out: &mut Cleanup,
+) {
+    if let Some(process) = running_in_legacy_unit(unit, sweep.running) {
+        out.skipped.push(Skipped {
+            kind: Kind::IdleUnit,
+            path: fp.to_path_buf(),
+            reason: format!(
+                "{} is running from it (pid {})",
+                process.exe.display(),
+                process.pid
+            ),
+        });
+        return;
+    }
+    let bytes = unit.bytes();
+    let files = unit.paths.len();
+    if sweep.apply {
+        // Fingerprint comes first so cargo never sees a fingerprint whose
+        // outputs were deleted. Stop if removing the fingerprint itself fails.
+        if let Err(e) = fsutil::remove_into(fp, trash) {
+            eprintln!(
+                "warning: cargo-steward: failed to remove {}: {e}",
+                fp.display()
+            );
+            return;
+        }
+        for path in &unit.paths {
+            if path == fp {
+                continue;
+            }
+            if let Err(e) = fsutil::remove_into(path, trash) {
+                eprintln!(
+                    "warning: cargo-steward: failed to remove {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+    out.actions.push(Action {
+        kind: Kind::IdleUnit,
+        path: fp.to_path_buf(),
+        files,
+        bytes,
+        note: format!("unused for {}", fsutil::ago(last_used)),
+    });
+}
+
+fn running_in_legacy_unit<'a>(
+    unit: &crate::ci::units::Unit,
+    running: &'a Running,
+) -> Option<&'a guard::Process> {
+    for path in &unit.paths {
+        if let Some(process) = running.inside(path) {
+            return Some(process);
+        }
+        if let (Some(parent), Some(name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+            && !name.contains('.')
+            && crate::ci::units::split_hashed(name).is_some()
+        {
+            let exe = UnitExe::new(parent, name);
+            if let Some(process) = running.started_from(&exe) {
+                return Some(process);
+            }
+        }
+    }
+    None
 }
 
 /// Removes `path` (when applying) and records it, unless a running program
@@ -2036,6 +2173,105 @@ mod tests {
         assert!(debug.join("build/new/fedcba9876543210").exists());
         assert!(!debug.join("incremental/old-1a2b").exists());
         assert!(debug.join("incremental/new-3c4d").exists());
+    }
+
+    #[test]
+    fn removes_idle_legacy_units_while_keeping_live_deps_and_running_exes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = build_dir(tmp.path(), "target");
+        let debug = root.join("debug");
+
+        // Old unused legacy unit: should be removed (fingerprint, build dir, deps files).
+        let stale_fp = debug.join(".fingerprint/stale-0123456789abcdef");
+        make(&stale_fp.join("lib-stale"));
+        fs::write(stale_fp.join("lib-stale"), "1111111111111111").unwrap();
+        fs::write(stale_fp.join("lib-stale.json"), r#"{"deps":[]}"#).unwrap();
+        make(&debug.join("build/stale-0123456789abcdef/out/gen.rs"));
+        make(&debug.join("deps/libstale-0123456789abcdef.rlib"));
+        make(&debug.join("deps/stale-0123456789abcdef.0a.1b.rcgu.o"));
+        age(&stale_fp, 30 * DAY);
+
+        // Old dependency still referenced by a recent unit: must stay.
+        let dep_fp = debug.join(".fingerprint/dep-1111111111111111");
+        make(&dep_fp.join("lib-dep"));
+        let dep_hash: u64 = 0x1122_3344_5566_7788;
+        let dep_hex: String = dep_hash
+            .to_le_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        fs::write(dep_fp.join("lib-dep"), &dep_hex).unwrap();
+        fs::write(dep_fp.join("lib-dep.json"), r#"{"deps":[]}"#).unwrap();
+        make(&debug.join("deps/libdep-1111111111111111.rlib"));
+        age(&dep_fp, 30 * DAY);
+
+        // Recent unit depending on `dep`.
+        let app_fp = debug.join(".fingerprint/app-2222222222222222");
+        make(&app_fp.join("bin-app"));
+        fs::write(app_fp.join("bin-app"), "2222222222222222").unwrap();
+        fs::write(
+            app_fp.join("bin-app.json"),
+            format!(r#"{{"deps":[[0,"dep",false,{dep_hash}]]}}"#),
+        )
+        .unwrap();
+        make(&debug.join("deps/app-2222222222222222"));
+
+        // Old unit whose binary is still running: must be guarded and skipped.
+        let srv_fp = debug.join(".fingerprint/srv-3333333333333333");
+        make(&srv_fp.join("bin-srv"));
+        fs::write(srv_fp.join("bin-srv"), "3333333333333333").unwrap();
+        fs::write(srv_fp.join("bin-srv.json"), r#"{"deps":[]}"#).unwrap();
+        let srv_exe = debug.join("deps/srv-3333333333333333");
+        make(&srv_exe);
+        age(&srv_fp, 30 * DAY);
+
+        let dirs = vec![BuildDir::inspect(&root, None)];
+        let policy = policy();
+        let running = Running::of(vec![guard::Process {
+            pid: 99,
+            exe: srv_exe.clone(),
+        }]);
+        let cleanup = clean(&dirs, sweep(&policy, &running, true));
+
+        assert!(!stale_fp.exists(), "stale fingerprint should be removed");
+        assert!(
+            !debug.join("build/stale-0123456789abcdef").exists(),
+            "stale build dir should be removed"
+        );
+        assert!(
+            !debug.join("deps/libstale-0123456789abcdef.rlib").exists(),
+            "stale rlib should be removed"
+        );
+        assert!(
+            !debug
+                .join("deps/stale-0123456789abcdef.0a.1b.rcgu.o")
+                .exists(),
+            "stale rcgu.o should be removed"
+        );
+        assert!(dep_fp.exists(), "live dependency fingerprint must stay");
+        assert!(
+            debug.join("deps/libdep-1111111111111111.rlib").exists(),
+            "live dependency rlib must stay"
+        );
+        assert!(app_fp.exists(), "recent unit must stay");
+        assert!(srv_fp.exists(), "running unit fingerprint must stay");
+        assert!(srv_exe.exists(), "running unit exe must stay");
+        assert!(
+            cleanup
+                .actions
+                .iter()
+                .any(|a| a.kind == Kind::IdleUnit && a.path == stale_fp),
+            "expected IdleUnit action for stale unit: {:?}",
+            cleanup.actions
+        );
+        assert!(
+            cleanup
+                .skipped
+                .iter()
+                .any(|s| s.kind == Kind::IdleUnit && s.path == srv_fp),
+            "expected guarded skip for running unit: {:?}",
+            cleanup.skipped
+        );
     }
 
     #[test]

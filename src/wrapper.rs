@@ -48,6 +48,7 @@ pub fn run(argv: Vec<OsString>) -> ! {
     let args = RustcArgs::parse(&argv[1..]);
     let inner = inner_wrapper_for(&config, &args);
     let direct = inner.is_none();
+    let sanitize_sccache_env = inner.as_deref().is_some_and(is_sccache_program);
     let mut command: Vec<OsString> = inner.into_iter().collect();
     command.extend(argv.iter().cloned());
 
@@ -90,6 +91,14 @@ pub fn run(argv: Vec<OsString>) -> ! {
     let started = Instant::now();
     let mut compile = Command::new(&command[0]);
     compile.args(&command[1..]);
+    if sanitize_sccache_env {
+        // sccache hashes every CARGO_* variable that reaches rustc, so a
+        // per-worktree CARGO_TARGET_DIR makes identical dependency builds miss
+        // across worktrees and projects. rustc itself does not read these.
+        compile
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR");
+    }
     if let Some(slot) = &slot {
         slot.describe_child(&mut compile);
     }
@@ -222,17 +231,23 @@ fn inner_wrapper_for(config: &Config, args: &RustcArgs) -> Option<OsString> {
     (name != "cargo-steward").then(|| path.into_os_string())
 }
 
-/// Whether an inner wrapper adds only overhead for this rustc invocation.
-/// `sccache` never caches incremental compiles (`-C incremental=...`) or
-/// non-compiling probes (`rustc -vV`, `--print`), so running rustc directly
-/// skips an extra process + server IPC hop and preserves direct CPU and RSS
-/// measurements for workspace crates.
-fn should_bypass_inner(program: &OsStr, args: &RustcArgs) -> bool {
-    let is_sccache = Path::new(program)
+/// Whether `program` is `sccache` or a thin wrapper script named `sccache-*`.
+fn is_sccache_program(program: &OsStr) -> bool {
+    Path::new(program)
         .file_stem()
         .and_then(OsStr::to_str)
-        .is_some_and(|stem| stem == "sccache");
-    is_sccache && (args.incremental || args.out_dir.is_none())
+        .is_some_and(|stem| stem == "sccache" || stem.starts_with("sccache-"))
+}
+
+/// Whether an inner wrapper adds only overhead for this rustc invocation.
+/// `sccache` never caches incremental compiles (`-C incremental=...`),
+/// non-compiling probes (`rustc -vV`, `--print`), `--test` harnesses, or
+/// non-cacheable crate types (`bin`, `proc-macro`, `dylib`, `cdylib`), so
+/// running rustc directly skips an extra process + server IPC hop and preserves
+/// direct CPU and peak RSS measurements for workspace binaries and tests.
+fn should_bypass_inner(program: &OsStr, args: &RustcArgs) -> bool {
+    is_sccache_program(program)
+        && (args.incremental || args.out_dir.is_none() || args.test || args.uncacheable_crate_type)
 }
 
 /// Whether `dir` is inside Cargo's download caches (`$CARGO_HOME/registry` or
@@ -313,6 +328,11 @@ pub struct RustcArgs {
     pub save_temps: bool,
     /// `-C incremental=...` is set.
     pub incremental: bool,
+    /// `--test` is set (builds a test harness executable).
+    pub test: bool,
+    /// Any `--crate-type` is one sccache never caches (`bin`, `proc-macro`,
+    /// `dylib`, `cdylib`).
+    pub uncacheable_crate_type: bool,
 }
 
 impl RustcArgs {
@@ -352,6 +372,14 @@ impl RustcArgs {
                 parsed.out_dir = Some(PathBuf::from(v));
             } else if let Some(v) = value("--emit") {
                 parsed.emit = Some(v);
+            } else if arg == "--test" {
+                parsed.test = true;
+            } else if let Some(v) = value("--crate-type") {
+                if v.split(',')
+                    .any(|kind| matches!(kind, "bin" | "proc-macro" | "dylib" | "cdylib"))
+                {
+                    parsed.uncacheable_crate_type = true;
+                }
             } else if let Some(option) = codegen_option(arg, &mut iter) {
                 let (key, val) = option.split_once('=').unwrap_or((&option, ""));
                 match key {
@@ -568,6 +596,8 @@ mod tests {
                 emit: Some("dep-info,link".into()),
                 save_temps: false,
                 incremental: true,
+                test: false,
+                uncacheable_crate_type: false,
             }
         );
         assert!(parsed.writes_objects());
@@ -1032,30 +1062,81 @@ mod tests {
     }
 
     #[test]
-    fn bypasses_sccache_only_for_incremental_and_probes() {
-        let inc = RustcArgs {
-            out_dir: Some(PathBuf::from("/t/debug/deps")),
-            incremental: true,
-            ..RustcArgs::default()
-        };
-        let cacheable = RustcArgs {
-            out_dir: Some(PathBuf::from("/t/debug/deps")),
-            incremental: false,
-            ..RustcArgs::default()
-        };
+    fn bypasses_sccache_for_non_cacheable_invocations_only() {
+        let inc = RustcArgs::parse(&args(&[
+            "--crate-name",
+            "app",
+            "--out-dir",
+            "/t/debug/deps",
+            "-C",
+            "incremental=/t/debug/incremental",
+        ]));
+        let cacheable_rlib = RustcArgs::parse(&args(&[
+            "--crate-name",
+            "dep",
+            "--crate-type",
+            "rlib",
+            "--out-dir",
+            "/t/debug/deps",
+        ]));
+        let cacheable_staticlib = RustcArgs::parse(&args(&[
+            "--crate-name",
+            "dep",
+            "--crate-type=lib,staticlib",
+            "--out-dir",
+            "/t/debug/deps",
+        ]));
+        let bin = RustcArgs::parse(&args(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "--out-dir",
+            "/t/debug/deps",
+        ]));
+        let proc_macro = RustcArgs::parse(&args(&[
+            "--crate-name",
+            "mac",
+            "--crate-type=proc-macro",
+            "--out-dir",
+            "/t/debug/deps",
+        ]));
+        let mixed_cdylib = RustcArgs::parse(&args(&[
+            "--crate-name",
+            "lib",
+            "--crate-type=rlib,cdylib",
+            "--out-dir",
+            "/t/debug/deps",
+        ]));
+        let test_harness = RustcArgs::parse(&args(&[
+            "--crate-name",
+            "app",
+            "--test",
+            "--out-dir",
+            "/t/debug/deps",
+        ]));
         let probe = RustcArgs::default();
-        assert!(should_bypass_inner("/usr/local/bin/sccache".as_ref(), &inc));
-        assert!(should_bypass_inner("sccache".as_ref(), &probe));
-        assert!(!should_bypass_inner(
-            "/usr/local/bin/sccache".as_ref(),
-            &cacheable
-        ));
+        for wrapper in [
+            "/usr/local/bin/sccache",
+            "sccache",
+            "/repo/scripts/sccache-rustc",
+        ] {
+            assert!(should_bypass_inner(wrapper.as_ref(), &inc));
+            assert!(should_bypass_inner(wrapper.as_ref(), &probe));
+            assert!(should_bypass_inner(wrapper.as_ref(), &bin));
+            assert!(should_bypass_inner(wrapper.as_ref(), &proc_macro));
+            assert!(should_bypass_inner(wrapper.as_ref(), &mixed_cdylib));
+            assert!(should_bypass_inner(wrapper.as_ref(), &test_harness));
+            assert!(!should_bypass_inner(wrapper.as_ref(), &cacheable_rlib));
+            assert!(!should_bypass_inner(wrapper.as_ref(), &cacheable_staticlib));
+        }
         // Never bypass a custom wrapper.
         assert!(!should_bypass_inner("/usr/local/bin/custom".as_ref(), &inc));
         assert!(!should_bypass_inner(
             "/usr/local/bin/custom".as_ref(),
             &probe
         ));
+        assert!(!should_bypass_inner("/usr/local/bin/custom".as_ref(), &bin));
     }
 
     #[test]

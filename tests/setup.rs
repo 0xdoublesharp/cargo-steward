@@ -278,6 +278,17 @@ fn skill_installs_for_detected_agents_and_reports_status() {
     let out = skill_cmd(&["skill", "uninstall"]);
     assert_eq!(out.matches("Removed ").count(), 2, "{out}");
     assert!(!claude_file.exists() && !codex_file.exists());
+
+    // `~/.agents` (Antigravity / shared agent skills dir) is detected too.
+    let agents = fx.home.join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    let agents_file = agents.join("skills/cargo-steward/SKILL.md");
+    let out = skill_cmd(&["skill", "install"]);
+    assert_eq!(out.matches("Installed ").count(), 3, "{out}");
+    assert_eq!(fs::read_to_string(&agents_file).unwrap(), shown);
+    let out = skill_cmd(&["skill", "uninstall"]);
+    assert_eq!(out.matches("Removed ").count(), 3, "{out}");
+    assert!(!agents_file.exists());
 }
 
 #[test]

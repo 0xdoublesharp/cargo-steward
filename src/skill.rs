@@ -23,7 +23,8 @@ pub struct Args {
 #[derive(Debug, clap::Subcommand)]
 enum Command {
     /// Install the skill for each agent found (Claude Code: ~/.claude/skills,
-    /// Codex: ~/.codex/skills), or into the given skills directories
+    /// Codex: ~/.codex/skills, shared agents: ~/.agents/skills), or into the
+    /// given skills directories
     Install {
         /// A skills directory to install into, instead of the detected ones
         /// (repeatable)
@@ -61,7 +62,7 @@ pub fn run(args: &Args) -> Result<()> {
         Command::Status => {
             let found = detected();
             if found.is_empty() {
-                println!("No agent skills directory found (~/.claude or ~/.codex).");
+                println!("No agent skills directory found (~/.claude, ~/.codex, or ~/.agents).");
             }
             for dir in found {
                 let file = dir.join(NAME).join("SKILL.md");
@@ -85,14 +86,17 @@ fn targets(given: &[PathBuf]) -> Result<Vec<PathBuf>> {
     }
     let found = detected();
     if found.is_empty() {
-        bail!("found neither ~/.claude nor ~/.codex; pass the agent's skills directory with --dir");
+        bail!(
+            "found neither ~/.claude, ~/.codex, nor ~/.agents; pass the agent's skills directory with --dir"
+        );
     }
     Ok(found)
 }
 
 /// Skills directories of the agents whose config directories exist: Claude
 /// Code's `~/.claude` (and `$CLAUDE_CONFIG_DIR` when that points elsewhere),
-/// and Codex's `~/.codex` (and `$CODEX_HOME`).
+/// Codex's `~/.codex` (and `$CODEX_HOME`), and shared agent skills under
+/// `~/.agents`.
 fn detected() -> Vec<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let var = |name: &str| {
@@ -105,6 +109,7 @@ fn detected() -> Vec<PathBuf> {
         home.as_ref().map(|h| h.join(".claude")),
         var("CODEX_HOME"),
         home.as_ref().map(|h| h.join(".codex")),
+        home.as_ref().map(|h| h.join(".agents")),
     ];
     let mut dirs: Vec<PathBuf> = Vec::new();
     for dir in candidates.into_iter().flatten() {

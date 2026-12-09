@@ -1169,6 +1169,119 @@ fn the_wrapper_records_the_peak_of_a_compiler_its_cache_wrapper_ran() {
     assert!(unmeasured["max_rss_bytes"].is_null(), "{unmeasured}");
 }
 
+#[test]
+fn sccache_strips_target_dir_env_and_bypasses_non_cacheable_compiles() {
+    let env = Env::new();
+    env.config("auto-gc = false\n");
+    let rustc = fake_rustc(&env.root, "exit 0");
+    let sccache = env.root.join("sccache");
+    let cache = env.root.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let miss_log = env.root.join("misses");
+    let call_log = env.root.join("calls");
+    // Model sccache: hashes every CARGO_* variable in the environment.
+    script(
+        &sccache,
+        r#"echo "$*" >> "$CALL_LOG"
+key=$(env | sed -n '/^CARGO_/p' | LC_ALL=C sort | cksum | awk '{print $1}')
+if [ -f "$CACHE/$key" ]; then exit 0; fi
+: > "$CACHE/$key"
+echo miss >> "$MISS_LOG"
+exec "$@""#,
+    );
+
+    // Two cacheable rlib compiles from different worktree target directories
+    // must produce the same CARGO_* environment for sccache (1 miss, 1 hit).
+    for dir in ["/scratch/wt-a", "/scratch/wt-b"] {
+        env.ok(env
+            .cmd(
+                &env.root,
+                &[
+                    rustc.to_str().unwrap(),
+                    "--crate-name",
+                    "dep",
+                    "--crate-type",
+                    "rlib",
+                    "--emit=dep-info,link",
+                    "--out-dir",
+                    env.root.to_str().unwrap(),
+                ],
+            )
+            .env("CARGO_STEWARD_INNER", &sccache)
+            .env("CARGO_TARGET_DIR", dir)
+            .env("CARGO_BUILD_TARGET_DIR", dir)
+            .env("CACHE", &cache)
+            .env("MISS_LOG", &miss_log)
+            .env("CALL_LOG", &call_log));
+    }
+    assert_eq!(
+        fs::read_to_string(&miss_log).unwrap().lines().count(),
+        1,
+        "different CARGO_TARGET_DIR values invalidated sccache"
+    );
+    assert_eq!(
+        fs::read_to_string(&call_log).unwrap().lines().count(),
+        2,
+        "both cacheable rlib builds should run through sccache"
+    );
+
+    // Non-cacheable crate types and --test bypass sccache completely so they
+    // skip IPC overhead and record direct compiler CPU/RSS.
+    let deps = env.root.join("target/debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    for (hash, extra) in [
+        ("1111111111111111", vec!["--crate-type", "bin"]),
+        ("2222222222222222", vec!["--crate-type=proc-macro"]),
+        ("3333333333333333", vec!["--crate-type", "rlib,cdylib"]),
+        ("4444444444444444", vec!["--crate-type", "dylib"]),
+        ("5555555555555555", vec!["--test"]),
+    ] {
+        let mut args = vec![
+            rustc.to_str().unwrap().to_owned(),
+            "--crate-name".into(),
+            "app".into(),
+            "-C".into(),
+            format!("extra-filename=-{hash}"),
+            "--emit=dep-info,link".into(),
+            "--out-dir".into(),
+            deps.to_str().unwrap().to_owned(),
+        ];
+        args.extend(extra.into_iter().map(str::to_owned));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        env.ok(env
+            .cmd(&env.root, &refs)
+            .env("CARGO_STEWARD_INNER", &sccache)
+            .env("CACHE", &cache)
+            .env("MISS_LOG", &miss_log)
+            .env("CALL_LOG", &call_log));
+        let obs: serde_json::Value = serde_json::from_slice(
+            &fs::read(deps.join(format!(".cargo-steward-{hash}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            obs["max_rss_bytes"].as_u64().is_some(),
+            "bypassed compile {hash} should record direct RSS: {obs}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&call_log).unwrap().lines().count(),
+        2,
+        "non-cacheable compiles should not invoke sccache"
+    );
+}
+
+#[test]
+fn stats_accepts_positional_dir_and_explains_empty_output() {
+    let env = Env::new();
+    let target = env.root.join("empty-target");
+    fs::create_dir_all(&target).unwrap();
+    let out = env.ok(&mut env.cmd(&env.root, &["stats", target.to_str().unwrap()]));
+    assert!(
+        out.contains(&target.display().to_string()),
+        "empty stats output should name the build directory: {out}"
+    );
+}
+
 /// Whether a process with this ID still runs. One that has exited but is
 /// not yet reaped does not.
 fn runs(pid: &str) -> bool {

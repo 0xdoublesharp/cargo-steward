@@ -195,15 +195,18 @@ pub fn collect(root: &Path) -> Vec<(PathBuf, Observation)> {
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// Build directory; defaults to the current workspace's Cargo output
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", conflicts_with = "dir")]
     pub target_dir: Option<PathBuf>,
+    /// Build directory (positional shorthand for --target-dir)
+    #[arg(value_name = "DIR")]
+    pub dir: Option<PathBuf>,
     /// Print one JSON document
     #[arg(long)]
     pub json: bool,
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    let root = match &args.target_dir {
+    let root = match args.target_dir.as_ref().or(args.dir.as_ref()) {
         Some(root) => root.clone(),
         None => crate::gc::build_dir_of(&std::env::current_dir().context("current directory")?)?,
     };
@@ -226,6 +229,10 @@ pub fn run(args: &Args) -> Result<()> {
             .then_with(|| b.1.calls.cmp(&a.1.calls))
             .then_with(|| a.1.crate_name.cmp(&b.1.crate_name))
     });
+    if observations.is_empty() {
+        println!("No recorded units in {}.", root.display());
+        return Ok(());
+    }
     println!(
         "{:>8} {:>10} {:>10} {:>10} {:>10}  CRATE",
         "CALLS", "EXECUTION", "QUEUED", "CPU", "PEAK RSS"

@@ -18,7 +18,7 @@
 
 mod marker;
 mod trim;
-mod units;
+pub(crate) mod units;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
