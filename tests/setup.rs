@@ -292,6 +292,45 @@ fn skill_installs_for_detected_agents_and_reports_status() {
 }
 
 #[test]
+fn skill_references_are_installed_checked_and_removed_with_the_entrypoint() {
+    let fx = Fixture::new();
+    let home = fx.home.join(".claude");
+    fs::create_dir_all(&home).unwrap();
+    let skill = home.join("skills/cargo-steward");
+    let reference = skill.join("references/operations.md");
+    fx.run(&["skill", "install"]);
+    let content = fs::read_to_string(&reference).unwrap();
+    assert!(!content.is_empty());
+    assert!(fx.run(&["skill", "status"]).contains("installed, current"));
+
+    fs::remove_file(&reference).unwrap();
+    assert!(fx.run(&["skill", "status"]).contains("out of date"));
+    fx.run(&["skill", "install"]);
+    assert_eq!(fs::read_to_string(&reference).unwrap(), content);
+    fs::write(&reference, "local notes").unwrap();
+    assert!(fx.run(&["skill", "status"]).contains("out of date"));
+    fx.run(&["skill", "uninstall"]);
+    assert_eq!(fs::read_to_string(&reference).unwrap(), "local notes");
+    assert!(!skill.join("SKILL.md").exists());
+    fs::remove_file(&reference).unwrap();
+    fx.run(&["skill", "install"]);
+    fx.run(&["skill", "uninstall"]);
+    assert!(!skill.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_does_not_write_through_a_link_to_an_external_reference_directory() {
+    let fx = Fixture::new();
+    let skill = fx.home.join(".claude/skills/cargo-steward");
+    fs::create_dir_all(&skill).unwrap();
+    std::os::unix::fs::symlink(&fx.root, skill.join("references")).unwrap();
+    fx.fail(&["skill", "install"]);
+    assert!(!fx.root.join("operations.md").exists());
+    assert!(!skill.join("SKILL.md").exists());
+}
+
+#[test]
 fn skill_installs_into_given_dirs() {
     let fx = Fixture::new();
     let dir = fx.root.join("skills");

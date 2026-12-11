@@ -11,6 +11,9 @@ use anyhow::{Context, Result, bail};
 /// The skill, `skills/cargo-steward/SKILL.md` in the repository.
 pub const SKILL: &str = include_str!("../skills/cargo-steward/SKILL.md");
 
+const REFERENCE: &str = "references/operations.md";
+const OPERATIONS: &str = include_str!("../skills/cargo-steward/references/operations.md");
+
 /// The directory name agents look the skill up by.
 const NAME: &str = "cargo-steward";
 
@@ -38,7 +41,7 @@ enum Command {
     },
     /// Show where the skill is installed and whether it's current
     Status,
-    /// Print the skill
+    /// Print the skill entrypoint
     Show,
 }
 
@@ -65,9 +68,10 @@ pub fn run(args: &Args) -> Result<()> {
                 println!("No agent skills directory found (~/.claude, ~/.codex, or ~/.agents).");
             }
             for dir in found {
-                let file = dir.join(NAME).join("SKILL.md");
+                let skill = dir.join(NAME);
+                let file = skill.join("SKILL.md");
                 let state = match fs::read_to_string(&file) {
-                    Ok(text) if text == SKILL => "installed, current",
+                    Ok(text) if text == SKILL && reference_current(&skill) => "installed, current",
                     Ok(_) => "installed, out of date (run `cargo steward skill install`)",
                     Err(_) => "not installed",
                 };
@@ -122,18 +126,42 @@ fn detected() -> Vec<PathBuf> {
     dirs
 }
 
-/// Writes the skill into `skills_dir/cargo-steward/SKILL.md`.
+fn reference_current(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(REFERENCE)).is_ok_and(|text| text == OPERATIONS)
+}
+
+// The skill root and its contents may point into a source checkout.
+fn check_paths(dir: &Path) -> Result<()> {
+    for path in [
+        dir.to_owned(),
+        dir.join("SKILL.md"),
+        dir.join("references"),
+        dir.join(REFERENCE),
+    ] {
+        if path.is_symlink() {
+            bail!("{} is a symlink; leaving it", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// Publish the entrypoint only after its reference is in place.
 fn install(skills_dir: &Path) -> Result<PathBuf> {
     let dir = skills_dir.join(NAME);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    check_paths(&dir)?;
+    let references = dir.join("references");
+    fs::create_dir_all(&references)
+        .with_context(|| format!("creating {}", references.display()))?;
+    crate::config::write_atomic(&dir.join(REFERENCE), OPERATIONS.as_bytes())?;
     let file = dir.join("SKILL.md");
     crate::config::write_atomic(&file, SKILL.as_bytes())?;
     Ok(file)
 }
 
-/// Removes the skill's directory, if it holds this skill (and nothing else).
+/// Remove the skill, keeping edited references and unrelated files.
 fn uninstall(skills_dir: &Path) -> Result<bool> {
     let dir = skills_dir.join(NAME);
+    check_paths(&dir)?;
     let file = dir.join("SKILL.md");
     let Ok(text) = fs::read_to_string(&file) else {
         return Ok(false);
@@ -142,6 +170,10 @@ fn uninstall(skills_dir: &Path) -> Result<bool> {
         bail!("{} isn't cargo-steward's skill; leaving it", file.display());
     }
     fs::remove_file(&file)?;
+    if reference_current(&dir) {
+        fs::remove_file(dir.join(REFERENCE))?;
+        let _ = fs::remove_dir(dir.join("references"));
+    }
     // Only if nothing else was put there.
     let _ = fs::remove_dir(&dir);
     Ok(true)
@@ -169,7 +201,10 @@ mod tests {
         use clap::CommandFactory;
         let cli = crate::Cli::command();
         let known: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
-        for word in SKILL.split("cargo steward ").skip(1) {
+        for word in [SKILL, OPERATIONS]
+            .into_iter()
+            .flat_map(|doc| doc.split("cargo steward ").skip(1))
+        {
             let command = word
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
                 .next()

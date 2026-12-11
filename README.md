@@ -438,14 +438,16 @@ are not used as compiler costs. `eviction: lru` selects recency alone;
 
 ## Agent skill
 
-`cargo steward skill install` installs a skill (`SKILL.md`) that teaches AI
-coding agents to build, clean up and retire worktrees with cargo-steward. It
-goes into the skills directory of each agent found, Claude Code
-(`$CLAUDE_CONFIG_DIR` or `~/.claude`) and Codex (`$CODEX_HOME` or
-`~/.codex`), or into each `--dir DIR` given. The skill is built into the
-binary: `skill status` shows whether each installed copy matches it, and
-`skill install` updates them. `skill show` prints it, and `skill uninstall`
-removes it.
+`cargo steward skill install` installs the [agent skill](skills/cargo-steward/SKILL.md)
+and its [operations reference](skills/cargo-steward/references/operations.md).
+It detects Claude Code (`~/.claude` and `$CLAUDE_CONFIG_DIR`), Codex
+(`~/.codex` and `$CODEX_HOME`), and the shared `~/.agents` directory.
+Pass `--dir DIR` once per skills directory to select the destinations yourself.
+
+`cargo steward skill status` compares both files in detected installations
+with the versions built into the binary. Use `skill install` to update them,
+`skill show` to print the entrypoint, and `skill uninstall` to remove the
+skill. Uninstall preserves edited reference files.
 
 ## Documentation
 
