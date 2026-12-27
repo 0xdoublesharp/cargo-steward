@@ -1,6 +1,8 @@
 //! End to end: real cargo builds through the wrapper, and cleanups of real
 //! build directories.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -8,10 +10,6 @@ use std::thread::sleep;
 use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_cargo-steward");
-
-/// The wrapper keeps objects modified within this long before a compile, so
-/// rebuilds in these tests are spaced further apart.
-const BETWEEN_BUILDS: Duration = Duration::from_millis(2200);
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -49,8 +47,8 @@ impl Fixture {
         fs::write(project.join("src/main.rs"), main).unwrap();
         let home = root.join("steward-home");
         fs::create_dir_all(&home).unwrap();
-        // These tests rebuild seconds apart and expect each replaced
-        // generation gone at once; `tests/safety.rs` covers the grace.
+        // Each replaced generation should go at once. tests/safety.rs
+        // covers the running-program grace period.
         fs::write(
             home.join("config.toml"),
             format!(
@@ -202,7 +200,7 @@ fn the_wrapper_keeps_one_generation_of_objects() {
     let generation = fx.objects();
     assert!(generation > 0, "the fixture should keep debug objects");
     for n in 0..3 {
-        sleep(BETWEEN_BUILDS);
+        common::age_objects(&fx.target, "leakfx");
         fx.edit(n);
         fx.build(true);
         assert_eq!(fx.objects(), generation, "after rebuild {n}");
@@ -276,7 +274,7 @@ fn failed_compiles_pass_through_and_keep_their_objects() {
     let fx = Fixture::new();
     fx.build(true);
     let before = fx.objects();
-    sleep(BETWEEN_BUILDS);
+    common::age_objects(&fx.target, "leakfx");
     fs::write(
         fx.project.join("src/m1.rs"),
         "pub fn f(x: u64) -> u64 { x + }\n",
@@ -414,6 +412,17 @@ fn concurrent_builds(settings: &str) -> (tempfile::TempDir, PathBuf, bool) {
     fs::create_dir_all(&log).unwrap();
     fs::write(home.join("config.toml"), settings).unwrap();
     let script = root.join("inner.sh");
+    // Observe both Cargo processes reaching the wrapper before measuring
+    // exclusion. The time spent starting Cargo isn't evidence of blocking.
+    let wrapper = root.join("wrapper.sh");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+case " $* " in *" --out-dir "*) : > "$BARRIER/arrived.$$" ;; esac
+exec "$STEWARD_BIN" "$@"
+"#,
+    )
+    .unwrap();
     fs::write(
         &script,
         format!(
@@ -434,6 +443,7 @@ fn concurrent_builds(settings: &str) -> (tempfile::TempDir, PathBuf, bool) {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let cargo = std::env::var_os("STEWARD_TEST_CARGO").unwrap_or_else(|| env!("CARGO").into());
     let mut builds: Vec<_> = ["one", "two"]
@@ -454,8 +464,11 @@ fn concurrent_builds(settings: &str) -> (tempfile::TempDir, PathBuf, bool) {
                 .env("CARGO_STEWARD_HOME", &home)
                 .env("CARGO_STEWARD_INNER", &script)
                 .env_remove("CARGO_STEWARD_MAX_COMPILES")
+                .env_remove("CARGO_STEWARD_MEMORY_BUDGET")
                 .env("CARGO_TERM_COLOR", "never")
-                .env("RUSTC_WRAPPER", BIN)
+                .env("RUSTC_WRAPPER", &wrapper)
+                .env("STEWARD_BIN", BIN)
+                .env("BARRIER", &log)
                 .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -463,24 +476,30 @@ fn concurrent_builds(settings: &str) -> (tempfile::TempDir, PathBuf, bool) {
                 .unwrap()
         })
         .collect();
-    let started = || {
+    let count = |prefix: &str| {
         fs::read_dir(&log)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("started."))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
             .count()
     };
-    // Keep each compiler inside the wrapper until the parent has observed
-    // both. A fast compiler cannot finish before its peer is scheduled.
-    let overlapped = (0..100).any(|_| {
-        if started() == 2 {
-            return builds
-                .iter_mut()
-                .all(|build| build.try_wait().unwrap().is_none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut contended = None;
+    while std::time::Instant::now() < deadline {
+        if count("arrived.") == 2 && count("started.") > 0 {
+            let since = contended.get_or_insert_with(std::time::Instant::now);
+            if count("started.") == 2
+                || (!settings.is_empty() && since.elapsed() >= Duration::from_millis(500))
+            {
+                break;
+            }
         }
-        sleep(Duration::from_millis(50));
-        false
-    });
+        sleep(Duration::from_millis(10));
+    }
+    let overlapped = count("started.") == 2;
+    let both_live = builds
+        .iter_mut()
+        .all(|build| build.try_wait().unwrap().is_none());
     // Release even after a timeout: with one slot the second compile is
     // expected to be blocked, and must still get a chance to finish.
     fs::write(log.join("release"), "").unwrap();
@@ -495,7 +514,11 @@ fn concurrent_builds(settings: &str) -> (tempfile::TempDir, PathBuf, bool) {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    assert_eq!(started(), 2, "each build compiles once");
+    assert!(
+        contended.is_some() && both_live,
+        "both builds must reach the barrier"
+    );
+    assert_eq!(count("started."), 2, "each build compiles once");
     (tmp, home, overlapped)
 }
 

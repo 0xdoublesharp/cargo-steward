@@ -8,6 +8,37 @@ use std::process::{Child, Command};
 use std::thread::sleep;
 use std::time::Duration;
 
+/// Put the previous generation just outside the wrapper's two-second
+/// timestamp slack, still well inside its running-program grace period.
+/// Leave sources, fingerprints and the linked executable untouched.
+pub fn age_objects(target: &std::path::Path, name: &str) {
+    use std::fs::{self, File, FileTimes};
+    let modified = std::time::SystemTime::now() - Duration::from_secs(5);
+    let mut pending = vec![target.to_path_buf()];
+    let mut aged = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file()
+                && file.starts_with(name)
+                && (file.ends_with(".rcgu.o") || file.ends_with(".rcgu.dwo"))
+            {
+                File::open(entry.path())
+                    .unwrap()
+                    .set_times(FileTimes::new().set_modified(modified))
+                    .unwrap();
+                aged += 1;
+            }
+        }
+    }
+    assert!(aged > 0, "no {name} debug objects to age");
+}
+
 /// Variables with which git picks a repository other than the one its
 /// working directory is in. Git sets them for the hooks and `rebase --exec`
 /// commands it runs; a test started from one must not act on that

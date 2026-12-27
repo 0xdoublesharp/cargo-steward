@@ -4,6 +4,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Merge build paths that resolve to the same directory. Discovery counts
+  the build once, and worktree removal checks all recorded owners.
+- Find target and temporary roots with a prefix or suffix around `{label}`.
+- Stop waiting for the full doctor timeout when a background process
+  inherits a finished probe's output pipe.
+
+### Changed
+
+- Avoid duplicate walks of overlapping scan roots and skip the target
+  directory listing when a build cannot be seeded.
+- Speed up the integration tests and add `scripts/coverage.sh` for repeat
+  coverage runs with fresh counters.
+
 ## [0.2.7] - 2026-12-09
 
 ### Fixed

@@ -450,7 +450,7 @@ impl Project {
 /// clears each unit's outputs before compiling it (rust-lang/cargo#17675),
 /// so nothing is left to keep.
 fn leaks(fx: &Fixture, project: &Project, generation: usize) -> bool {
-    sleep(Duration::from_millis(2200));
+    common::age_objects(&project.target, "graced");
     project.edit(100);
     project.build_unwrapped(fx);
     let leaked = project.objects() > generation;
@@ -467,7 +467,7 @@ fn the_wrapper_keeps_replaced_objects_while_the_binary_runs() {
     let generation = project.objects();
     assert!(generation > 0, "the project should keep debug objects");
 
-    sleep(Duration::from_millis(2200));
+    common::age_objects(&project.target, "graced");
     project.edit(0);
     project.build(&fx);
     assert_eq!(
@@ -477,7 +477,7 @@ fn the_wrapper_keeps_replaced_objects_while_the_binary_runs() {
     );
 
     let program = project.run();
-    sleep(Duration::from_millis(2200));
+    common::age_objects(&project.target, "graced");
     project.edit(1);
     project.build(&fx);
     let while_running = project.objects();
@@ -491,7 +491,7 @@ fn the_wrapper_keeps_replaced_objects_while_the_binary_runs() {
     );
 
     drop(program);
-    sleep(Duration::from_millis(2200));
+    common::age_objects(&project.target, "graced");
     project.edit(2);
     project.build(&fx);
     assert_eq!(

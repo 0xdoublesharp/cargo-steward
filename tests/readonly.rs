@@ -13,6 +13,11 @@ fn run(home: &Path, cargo_home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("CARGO_STEWARD_HOME", home)
         .env("CARGO_HOME", cargo_home)
+        // The permissions test needs no host toolchains or cache daemon.
+        // Doctor's tool probes have their own fixtures in tests/doctor.rs.
+        .env("HOME", cargo_home)
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("RUSTUP_HOME")
         .env_remove("CARGO")
         .env_remove("RUSTC_WRAPPER")
         .output()
