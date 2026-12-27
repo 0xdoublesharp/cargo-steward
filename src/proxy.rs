@@ -425,27 +425,10 @@ pub fn tmp_roots(config: &Config) -> Vec<PathBuf> {
 }
 
 fn expanded_roots<'a>(configured: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for setting in configured {
-        let Ok(path) = root(setting) else {
-            continue;
-        };
-        let text = path.to_string_lossy().into_owned();
-        match text.split_once("{label}") {
-            None => found.push(path),
-            Some((before, after)) => {
-                let after = after.trim_start_matches('/');
-                for label in crate::fsutil::subdirs(Path::new(before)) {
-                    found.push(if after.is_empty() {
-                        label
-                    } else {
-                        label.join(after)
-                    });
-                }
-            }
-        }
-    }
-    found.retain(|p| p.is_dir());
+    let mut found: Vec<_> = configured
+        .flat_map(|setting| label_roots(setting))
+        .map(|(_, path)| path)
+        .collect();
     found.sort();
     found.dedup();
     found
@@ -565,7 +548,11 @@ fn label_roots(setting: &Path) -> Vec<(Option<String>, PathBuf)> {
     };
     let text = full.to_string_lossy().into_owned();
     if !text.contains("{label}") {
-        return vec![(None, full)];
+        return if full.is_dir() {
+            vec![(None, full)]
+        } else {
+            Vec::new()
+        };
     }
     let parts: Vec<&std::ffi::OsStr> = full.iter().collect();
     let Some(at) = parts
@@ -612,7 +599,7 @@ fn route_env(plan: &Plan, me: Option<&Path>) -> Result<Vec<(OsString, OsString)>
         return Ok(Vec::new());
     }
     if let Some(target) = &plan.target {
-        let fresh = is_empty(target);
+        let fresh = plan.seed_from.is_some() && is_empty(target);
         fs::create_dir_all(target)?;
         if fresh
             && let (Some(namespace), Some(me)) = (&plan.seed_from, me)
@@ -1337,6 +1324,25 @@ mod tests {
         assert_eq!(
             routed_tmp_dir(&no_tmp, Path::new("/s/cargo/r-0123456789/main")),
             None
+        );
+    }
+
+    #[test]
+    fn discovery_matches_labels_embedded_in_a_directory_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        for dir in ["cache-a-build/a", "cache-b-build/a", "other-a-build/a"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let config = Config {
+            target_root: Some(base.join("cache-{label}-build/{label}")),
+            tmp_root: Some(base.join("cache-{label}-build")),
+            ..Config::default()
+        };
+        assert_eq!(target_roots(&config), [base.join("cache-a-build/a")]);
+        assert_eq!(
+            tmp_roots(&config),
+            [base.join("cache-a-build"), base.join("cache-b-build")]
         );
     }
 

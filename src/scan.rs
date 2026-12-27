@@ -182,13 +182,14 @@ fn scan_dir_once(dir: &Path) -> Option<DirScan> {
                 }
                 out.children.push(entry.path());
             }
-        } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
-            match name.as_ref() {
-                ".rustc_info.json" | ".rustc-info.json" => out.has_rustc_info = true,
-                "CACHEDIR.TAG" => out.has_tag_file = true,
-                "Cargo.toml" => out.has_cargo_toml = true,
-                _ => {}
-            }
+        } else {
+            let marker = match name.as_ref() {
+                ".rustc_info.json" | ".rustc-info.json" => &mut out.has_rustc_info,
+                "CACHEDIR.TAG" => &mut out.has_tag_file,
+                "Cargo.toml" => &mut out.has_cargo_toml,
+                _ => continue,
+            };
+            *marker |= ft.is_file() || (ft.is_symlink() && entry.path().is_file());
         }
     }
     Some(out)
@@ -261,7 +262,10 @@ fn inspect_for_discovery(
             }
         }
     }
-    let cargo_tag = scan.has_tag_file && has_cargo_tag(dir);
+    if depth >= max_depth && !want_builds {
+        return Vec::new();
+    }
+    let cargo_tag = !scan.has_rustc_info && scan.has_tag_file && has_cargo_tag(dir);
     let is_root = scan.has_rustc_info || (cargo_tag && has_any_profile(&scan.children));
     if is_root {
         if want_builds {
@@ -286,7 +290,10 @@ fn walk_discover(
     let mut builds = Vec::new();
     let mut trash = Vec::new();
     let mut depth1: Vec<PathBuf> = Vec::new();
-    for root in roots {
+    // Explicit roots get their own full depth budget, even under a
+    // shallower scan root. Don't also visit them from their parent.
+    let roots: HashSet<_> = roots.iter().collect();
+    for &root in &roots {
         let children = inspect_for_discovery(
             root,
             0,
@@ -296,7 +303,7 @@ fn walk_discover(
             &mut builds,
             &mut trash,
         );
-        depth1.extend(children);
+        depth1.extend(children.into_iter().filter(|child| !roots.contains(child)));
     }
     // Expand one more level before fanning out so one large top-level project
     // directory (e.g., `/Volumes/Scratch/olc` with `build/`, `tmp/`, `data/`)
@@ -321,7 +328,9 @@ fn walk_discover(
             builds.extend(local_builds);
             trash.extend(local_trash);
             for child in children {
-                next.push((child, 2));
+                if !roots.contains(&child) {
+                    next.push((child, 2));
+                }
             }
         }
         next
@@ -343,7 +352,9 @@ fn walk_discover(
                 &mut local_trash,
             );
             for child in children {
-                stack.push((child, depth + 1));
+                if !roots.contains(&child) {
+                    stack.push((child, depth + 1));
+                }
             }
         }
         (local_builds, local_trash)
@@ -1951,6 +1962,22 @@ mod tests {
         contents.extend([0u8; 1000]);
         write(&output, &contents);
         assert_eq!(named_objects(&output), HashSet::from([name.to_owned()]));
+    }
+
+    #[test]
+    fn overlapping_roots_keep_their_independent_depth_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let nested = root.join("project/cargo");
+        let build = nested.join("repo/main");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join(".rustc_info.json"), "{}").unwrap();
+        let trash = nested.join(".steward-trash-123-0-0");
+        fs::create_dir(&trash).unwrap();
+        assert!(discover(std::slice::from_ref(&root), 2).is_empty());
+        let found = discover_all(&[root, nested.clone(), nested], 2);
+        assert_eq!(found.builds, [build]);
+        assert_eq!(found.trash, [trash]);
     }
 
     #[test]

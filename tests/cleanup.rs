@@ -838,6 +838,39 @@ fn stranded_trash_is_visible_without_an_original_build_directory() {
 }
 
 #[test]
+fn interrupted_deletion_respects_nested_builds_and_pins() {
+    let f = Fixture::new("");
+    let trash = f.root.join(".steward-trash-gone-0-0");
+    let build = f.build_dir(".steward-trash-gone-0-0/job/target", Duration::ZERO);
+    let pin = build.join(".cargo-steward-keep");
+    let lock = File::create(build.join("debug/.cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let (busy, _) = f.steward_json(&["gc", "--apply"]);
+    assert!(
+        busy["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("using it"),
+        "{busy}"
+    );
+    assert!(build.exists());
+    drop(lock);
+    fs::write(&pin, "").unwrap();
+    let (pinned, _) = f.steward_json(&["gc", "--apply"]);
+    assert!(
+        pinned["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("pinned"),
+        "{pinned}"
+    );
+    assert!(pin.exists());
+    fs::remove_file(pin).unwrap();
+    let (applied, _) = f.steward_json(&["gc", "--apply"]);
+    assert!(!trash.exists(), "{applied}");
+}
+
+#[test]
 fn stranded_trash_keeps_live_owners_and_rejects_invalid_paths() {
     let f = Fixture::new("");
     let recorded = f.build_dir("current", Duration::ZERO);
@@ -985,6 +1018,64 @@ fn retirement_ignores_another_checkouts_target_environment() {
         "{doc}"
     );
     assert!(tmp.exists());
+}
+
+#[test]
+fn recorded_aliases_preserve_all_owners_and_count_the_build_once() {
+    let (f, wt, build, tmp) = retirement_fixture();
+    f.build_dir(
+        build.strip_prefix(&f.root).unwrap().to_str().unwrap(),
+        Duration::ZERO,
+    );
+    let alias = f.root.join("alias");
+    std::os::unix::fs::symlink(&build, &alias).unwrap();
+    // Also discover the same build through the alias, as happens when
+    // a scan root and an explicitly configured target root overlap.
+    fs::write(
+        f.home.join("config.toml"),
+        format!(
+            "scan-roots = [{:?}, {:?}]\ntarget-root = {:?}\ntmp-root = {:?}\n",
+            f.root,
+            alias,
+            f.root.join("cargo"),
+            f.root.join("tmp")
+        ),
+    )
+    .unwrap();
+    let other = f.root.join("another-worktree");
+    fs::create_dir_all(&other).unwrap();
+    record(
+        &f,
+        &[
+            (&build, std::slice::from_ref(&wt)),
+            (&alias, std::slice::from_ref(&other)),
+        ],
+    );
+    for args in [&["status"][..], &["status", "--discover", "--sizes"]] {
+        let (doc, _) = f.steward_json(args);
+        let dirs = doc["build_dirs"].as_array().unwrap();
+        assert_eq!(dirs.len(), 1, "{doc}");
+        assert_eq!(dirs[0]["path"], build.to_str().unwrap());
+        let owners = dirs[0]["workspaces"].as_array().unwrap();
+        assert!(owners.contains(&serde_json::json!(wt)));
+        assert!(owners.contains(&serde_json::json!(other)));
+    }
+    for apply in [false, true] {
+        let mut args = vec!["remove", "--worktree", wt.to_str().unwrap()];
+        if apply {
+            args.push("--apply");
+        }
+        let (doc, _) = f.steward_json(&args);
+        assert!(doc["actions"].as_array().unwrap().is_empty(), "{doc}");
+        assert!(
+            doc["skipped"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("another worktree"),
+            "{doc}"
+        );
+        assert!(build.exists() && tmp.exists());
+    }
 }
 
 #[test]

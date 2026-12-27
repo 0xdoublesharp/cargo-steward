@@ -356,7 +356,10 @@ fn inventory_discovered(
         roots.extend(scan::discover(scan_roots, SCAN_DEPTH));
         Vec::new()
     };
-    let roots = scan::outermost(roots);
+    // Directory entries can spell a path differently from Cargo (notably
+    // on case-insensitive APFS). Match the registry before inspecting,
+    // sizing or scheduling cleanup of the same directory twice.
+    let roots = scan::outermost(roots.into_iter().map(resolved_root).collect());
     let dirs = fsutil::parallel_map(&roots, |root| {
         BuildDir::inspect(root, registry.roots.get(root))
     });
@@ -392,6 +395,10 @@ fn resolve_registry(compacted: &Registry, containers: &[&str]) -> Registry {
     resolve_registry_with(compacted, containers, config::cargo_home().as_deref())
 }
 
+fn resolved_root(root: PathBuf) -> PathBuf {
+    root.canonicalize().unwrap_or(root)
+}
+
 fn resolve_registry_with(
     compacted: &Registry,
     containers: &[&str],
@@ -405,7 +412,11 @@ fn resolve_registry_with(
             .retain(|w| !crate::wrapper::is_cargo_download_cache(w, cargo_home));
         cleaned.linked.retain(|w, _| cleaned.workspaces.contains(w));
         if let Some(found) = scan::find_root(root) {
-            registry.roots.entry(found).or_default().absorb(&cleaned);
+            registry
+                .roots
+                .entry(resolved_root(found))
+                .or_default()
+                .absorb(&cleaned);
         } else if on_missing_volume(root, containers) {
             registry
                 .roots
@@ -1565,10 +1576,21 @@ pub fn remove_requested(
             .map(|dir| (Kind::Orphaned, dir))
             .collect();
         (registry, orphans)
-    } else if apply {
-        (ledger::compact(&paths)?, Vec::new())
     } else {
-        (ledger::peek(&paths), Vec::new())
+        // Requested paths are canonical. Resolve recorded aliases too so
+        // --worktree cannot miss another checkout sharing this output.
+        let recorded = if apply {
+            ledger::compact(&paths)?
+        } else {
+            ledger::peek(&paths)
+        };
+        // Leave unrelated records intact, including unreachable volumes.
+        let mut registry = Registry::default();
+        for (path, info) in recorded.roots {
+            let root = scan::find_root(&path).map(resolved_root).unwrap_or(path);
+            registry.roots.entry(root).or_default().absorb(&info);
+        }
+        (registry, Vec::new())
     };
     let sweep = Sweep {
         policy: &policy,

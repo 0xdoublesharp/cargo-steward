@@ -49,11 +49,11 @@ pub fn run(command: &mut Command, limit: Duration) -> Option<Ran> {
         success: status.success(),
         ..Ran::default()
     };
+    // A daemon can inherit either pipe. Once the command exits, give
+    // both readers one short drain window instead of the full probe limit.
+    let drain = Instant::now() + Duration::from_millis(200);
     for _ in 0..2 {
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(200));
-        match rx.recv_timeout(wait) {
+        match rx.recv_timeout(drain.saturating_duration_since(Instant::now())) {
             Ok((0, bytes)) => ran.stdout = String::from_utf8_lossy(&bytes).into_owned(),
             Ok((_, bytes)) => ran.stderr = String::from_utf8_lossy(&bytes).into_owned(),
             Err(_) => break,
@@ -111,12 +111,13 @@ mod tests {
         // its server) with its stdout and stderr open.
         let started = Instant::now();
         let ran = run(
-            Command::new("sh").args(["-c", "sleep 3 & exit 0"]),
-            Duration::from_millis(500),
+            Command::new("sh").args(["-c", "sleep 3 >&2 & echo ready"]),
+            LIMIT,
         )
         .unwrap();
         assert!(ran.success);
-        assert!(ran.stdout.is_empty() && ran.stderr.is_empty());
+        assert_eq!(ran.stdout.trim(), "ready");
+        assert!(ran.stderr.is_empty());
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
