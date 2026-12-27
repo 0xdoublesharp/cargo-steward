@@ -103,7 +103,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - name: Shellcheck
-        run: shellcheck scripts/install.sh
+        run: shellcheck scripts/install.sh scripts/coverage.sh tests/coverage.sh
+      - name: Check coverage cache invalidation
+        run: sh tests/coverage.sh
       - name: Trim Cargo build cache
         uses: ./
         with:

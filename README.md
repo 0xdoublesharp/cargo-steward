@@ -475,12 +475,11 @@ shellcheck scripts/install.sh
 CI runs on macOS and Linux, with additional end-to-end checks against
 Cargo beta and nightly.
 
-For local coverage, install `cargo-llvm-cov` and the pinned toolchain's
+For local coverage, use Python 3, `cargo-llvm-cov` and the pinned toolchain's
 `llvm-tools-preview` component. Run `./scripts/coverage.sh` for the full
 suite or `./scripts/coverage.sh --html` for a browsable report. Each run
-clears the previous counters and reuses the instrumented build. After
-changing toolchains or renaming test targets, run `cargo llvm-cov --locked`
-once to rebuild the coverage binaries.
+clears the previous counters. The script reuses the instrumented build
+until the toolchain, dependency graph or test target names change.
 
 [rust-lang/rust#161824]: https://github.com/rust-lang/rust/issues/161824
 [rust-lang/cargo#16665]: https://github.com/rust-lang/cargo/issues/16665
