@@ -75,7 +75,10 @@ pub fn probe_roots(roots: &[PathBuf]) -> Vec<RootStatus> {
             .zip(md)
             .map(|(root, job)| RootStatus {
                 root: root.clone(),
-                excluded: tm.iter().find(|e| &e.path == root).map(|e| e.excluded),
+                excluded: tm
+                    .iter()
+                    .find(|e| &e.path == root || crate::fsutil::same_file(&e.path, root))
+                    .map(|e| e.excluded),
                 indexing: job.join().unwrap_or(Indexing::Unknown),
             })
             .collect()

@@ -310,19 +310,25 @@ pub fn report(
         .filter(|(_, size)| size.is_some())
         .map(|(t, _)| t.name.as_str())
         .collect();
+    let remove_hint = if removable.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nTo remove: rustup toolchain uninstall {}",
+            removable.join(" ")
+        )
+    };
     out.say(
         Level::Info,
         format!(
             "{} of {} installed toolchains ({} of {}) aren't the default, active, or pinned by any of\n\
              {projects} recorded project(s). Projects that haven't built through cargo-steward, and\n\
-             `cargo +toolchain` commands, aren't seen; check before removing.\n{}\n\
-             To remove: rustup toolchain uninstall {}",
+             `cargo +toolchain` commands, aren't seen; check before removing.\n{}{remove_hint}",
             unused.len(),
             probe.installed.len(),
             human(reclaim),
             human(total),
             lines.join("\n"),
-            removable.join(" ")
         ),
     );
 }
@@ -424,5 +430,21 @@ mod tests {
                 ("1.95-aarch64-apple-darwin", Some(4)),
             ]
         );
+    }
+
+    #[test]
+    fn linked_only_unused_toolchains_omit_empty_uninstall_command() {
+        let probe = Probe {
+            installed: parse_list("stable-aarch64-apple-darwin (active, default)\nstage1\n"),
+            versions: vec![None; 2],
+            sizes: vec![Some(10), None],
+            overrides: vec![],
+            toolchains_dir: PathBuf::new(),
+        };
+        let mut out = Report::default();
+        report(&mut out, Some(&probe), &BTreeMap::new(), 1);
+        let text = out.text();
+        assert!(text.contains("stage1"), "{text}");
+        assert!(!text.contains("rustup toolchain uninstall"), "{text}");
     }
 }

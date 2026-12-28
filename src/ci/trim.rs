@@ -516,27 +516,25 @@ fn evict_linked(
     policy: Eviction,
     dependents: &[Vec<usize>],
 ) -> Vec<usize> {
-    if policy == Eviction::Lru
-        || dependents.is_empty()
-        || items.iter().all(|(_, _, ms)| ms.is_none())
-    {
-        return evict(items, excess, policy);
-    }
     let mut densities: Vec<_> = items
         .iter()
-        .filter_map(|(_, b, c)| c.map(|c| (c, (*b).max(1))))
+        .filter_map(|(_, b, c)| Some((c.filter(|&n| n > 0)?, (*b).max(1))))
         .collect();
+    if policy == Eviction::Lru || dependents.is_empty() || densities.is_empty() {
+        return evict(items, excess, policy);
+    }
     densities.sort_by(|a, b| {
         (u128::from(a.0) * u128::from(b.1)).cmp(&(u128::from(b.0) * u128::from(a.1)))
     });
     let fallback = densities[densities.len() / 2];
-    let costs: Vec<u64> = items
+    // Scale every unit's cost by `fallback.1` so unmeasured units inherit the
+    // exact median cost density (`fallback.0 / fallback.1`) without integer
+    // division truncating small crates down to zero.
+    let costs: Vec<u128> = items
         .iter()
-        .map(|(_, b, c)| {
-            c.unwrap_or_else(|| {
-                (u128::from(fallback.0) * u128::from(*b) / u128::from(fallback.1))
-                    .min(u128::from(u64::MAX)) as u64
-            })
+        .map(|(_, b, c)| match c.filter(|&n| n > 0) {
+            Some(c) => u128::from(c).saturating_mul(u128::from(fallback.1)),
+            None => u128::from(fallback.0).saturating_mul(u128::from((*b).max(1))),
         })
         .collect();
     let mut affected = vec![Vec::new(); items.len()];
@@ -557,7 +555,7 @@ fn evict_linked(
         .collect();
     let mut damage: Vec<u128> = closures
         .iter()
-        .map(|c| c.iter().map(|&i| u128::from(costs[i])).sum())
+        .map(|c| c.iter().fold(0u128, |acc, &i| acc.saturating_add(costs[i])))
         .collect();
     let mut invalidated = vec![false; items.len()];
     let mut removed = vec![false; items.len()];
@@ -579,7 +577,7 @@ fn evict_linked(
             if !invalidated[j] {
                 invalidated[j] = true;
                 for &candidate in &affected[j] {
-                    damage[candidate] = damage[candidate].saturating_sub(u128::from(costs[j]));
+                    damage[candidate] = damage[candidate].saturating_sub(costs[j]);
                 }
             }
         }
@@ -1372,6 +1370,32 @@ mod tests {
         assert!(
             report.removed.is_empty(),
             "a unit whose removal failed completely must not be counted: {report:?}"
+        );
+    }
+
+    #[test]
+    fn evict_linked_keeps_small_unmeasured_units_at_median_density() {
+        // Measured unit 0: 1ms / 10MB (very cheap per byte).
+        // Measured unit 1: 100ms / 1MB (expensive per byte; median is 100ms/1MB or 1ms/10MB).
+        // Measured unit 2: 200ms / 1MB (expensive).
+        // Median of [1/10M, 100/1M, 200/1M] is 100ms / 1MB.
+        // Unmeasured unit 3: 5KB (smaller than 1MB/100 = 10KB, so integer division
+        // `(100 * 5KB) / 1MB` previously truncated to 0 and evicted it before unit 0!).
+        let items = vec![
+            (at(100), 10_000_000, Some(1)),
+            (at(100), 1_000_000, Some(100)),
+            (at(100), 1_000_000, Some(200)),
+            (at(100), 5_000, None),
+        ];
+        let deps = vec![vec![], vec![], vec![], vec![]];
+        let chosen = evict_linked(&items, 1, Eviction::RebuildCost, &deps);
+        assert_eq!(chosen, vec![0]);
+
+        // Zero-cost observations fall back cleanly to LRU instead of dividing/panicking.
+        let zero = vec![(at(20), 100, Some(0)), (at(10), 100, Some(0))];
+        assert_eq!(
+            evict_linked(&zero, 50, Eviction::RebuildCost, &[vec![], vec![]]),
+            vec![1]
         );
     }
 }

@@ -130,7 +130,7 @@ fn kqueue_wait_exit(parent: u32) -> bool {
         return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }
     if rc > 0 {
-        return true;
+        return kqueue_event_means_exited(&event);
     }
     if orphaned(parent, parent_id()) {
         return true;
@@ -148,13 +148,25 @@ fn kqueue_wait_exit(parent: u32) -> bool {
             )
         };
         if ready > 0 {
-            return true;
+            return kqueue_event_means_exited(&event);
         }
         if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }
         return false;
     }
+}
+
+/// When `kevent` receives a non-empty event list, changelist registration
+/// errors are returned inline as `EV_ERROR` with errno in `data` (and `rc > 0`).
+/// Only `ESRCH` means the parent already exited; any other error (`EPERM`, etc.)
+/// must fall back to polling rather than claiming exit.
+#[cfg(target_os = "macos")]
+fn kqueue_event_means_exited(event: &libc::kevent) -> bool {
+    if event.flags & libc::EV_ERROR != 0 {
+        return event.data == libc::ESRCH as isize;
+    }
+    true
 }
 
 /// Whether the process that started this one has exited, given its ID then
@@ -200,5 +212,21 @@ mod tests {
         assert!(!orphaned(1, 1));
         // A subreaper adopts orphans on Linux; macOS has none.
         assert_eq!(orphaned(4121, 977), !cfg!(target_os = "macos"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kqueue_ev_error_only_treats_esrch_as_exited() {
+        // SAFETY: kevent is plain data; zeroed is valid.
+        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        ev.flags = libc::EV_ERROR;
+        ev.data = libc::EPERM as isize;
+        assert!(!kqueue_event_means_exited(&ev));
+        ev.data = libc::ESRCH as isize;
+        assert!(kqueue_event_means_exited(&ev));
+        ev.flags = 0;
+        ev.fflags = libc::NOTE_EXIT;
+        ev.data = 0;
+        assert!(kqueue_event_means_exited(&ev));
     }
 }

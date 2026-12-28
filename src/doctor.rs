@@ -316,14 +316,20 @@ fn system_disk_build_dirs(
         return Vec::new();
     };
     let on_home = |p: &Path| fsutil::device(p) == Some(home_device);
+    let resolved = |p: PathBuf| p.canonicalize().unwrap_or(p);
     let mut roots: Vec<PathBuf> = registry
         .roots
         .keys()
         .filter_map(|r| scan::find_root(r))
+        .map(resolved)
         .filter(|r| on_home(r))
         .collect();
     let local_roots: Vec<PathBuf> = scan_roots.iter().filter(|r| on_home(r)).cloned().collect();
-    roots.extend(scan::discover(&local_roots, SCAN_DEPTH));
+    roots.extend(
+        scan::discover(&local_roots, SCAN_DEPTH)
+            .into_iter()
+            .map(resolved),
+    );
     scan::outermost(roots)
 }
 
@@ -496,17 +502,22 @@ fn toolchain_pin(dir: &Path) -> Option<(PathBuf, String)> {
             let Ok(text) = fs::read_to_string(&file) else {
                 continue;
             };
-            let channel = text
-                .parse::<toml_edit::DocumentMut>()
-                .ok()
-                .and_then(|doc| {
-                    doc.get("toolchain")?
-                        .get("channel")?
-                        .as_str()
-                        .map(str::to_owned)
-                })
-                .or_else(|| text.lines().next().map(|l| l.trim().to_owned()))?;
-            return Some((file, channel));
+            let channel = match text.parse::<toml_edit::DocumentMut>() {
+                Ok(doc) => doc
+                    .get("toolchain")
+                    .and_then(|t| t.get("channel"))
+                    .and_then(|c| c.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                Err(_) if name == "rust-toolchain" => text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(str::to_owned),
+                Err(_) => None,
+            };
+            return channel.map(|c| (file, c));
         }
     }
     None
@@ -754,5 +765,32 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("rust-toolchain"), "nightly-2026-01-01\n").unwrap();
         assert_eq!(toolchain_pin(&legacy).unwrap().1, "nightly-2026-01-01");
+
+        // A rust-toolchain.toml without a channel does not report `[toolchain]` as the channel.
+        let no_channel = tmp.path().join("r");
+        fs::create_dir_all(&no_channel).unwrap();
+        fs::write(
+            no_channel.join("rust-toolchain.toml"),
+            "[toolchain]\ncomponents = [\"rustfmt\"]\n",
+        )
+        .unwrap();
+        assert_eq!(toolchain_pin(&no_channel), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_disk_build_dirs_deduplicates_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join(".rustc_info.json"), "{}").unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut registry = ledger::Registry::default();
+        registry.roots.insert(real.clone(), Default::default());
+        registry.roots.insert(alias.clone(), Default::default());
+        let found = system_disk_build_dirs(&registry, &[alias], fsutil::device(&base));
+        assert_eq!(found, [real]);
     }
 }

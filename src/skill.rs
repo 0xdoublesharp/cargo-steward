@@ -115,11 +115,20 @@ fn detected() -> Vec<PathBuf> {
         home.as_ref().map(|h| h.join(".codex")),
         home.as_ref().map(|h| h.join(".agents")),
     ];
+    detected_from(candidates.into_iter().flatten())
+}
+
+fn detected_from(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in candidates.into_iter().flatten() {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
         let skills = dir.join("skills");
-        let same = |d: &PathBuf| d.canonicalize().ok() == skills.canonicalize().ok() && d.exists();
-        if dir.is_dir() && !dirs.iter().any(|d| d == &skills || same(d)) {
+        let resolved = crate::proxy::route::resolve(&skills);
+        if !seen.contains(&resolved) {
+            seen.push(resolved);
             dirs.push(skills);
         }
     }
@@ -237,5 +246,16 @@ mod tests {
         fs::create_dir_all(skills.join(NAME)).unwrap();
         fs::write(skills.join(NAME).join("SKILL.md"), "---\nname: mine\n---\n").unwrap();
         assert!(uninstall(&skills).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detected_deduplicates_alias_config_dirs_before_skills_dir_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join(".claude");
+        fs::create_dir(&real).unwrap();
+        let alias = tmp.path().join("claude-link");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert_eq!(detected_from([alias.clone(), real]), [alias.join("skills")]);
     }
 }

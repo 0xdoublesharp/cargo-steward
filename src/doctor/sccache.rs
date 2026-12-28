@@ -209,6 +209,7 @@ pub fn report(out: &mut Report, probe: &Probe, workspaces: &BTreeSet<PathBuf>) {
                 &stats.local_dir,
                 env::var_os("SCCACHE_DIR").filter(|v| !v.is_empty()),
             ) && Path::new(&here) != server
+                && !fsutil::same_file(Path::new(&here), server)
             {
                 out.say(
                     Level::Warn,
@@ -232,13 +233,14 @@ pub fn report(out: &mut Report, probe: &Probe, workspaces: &BTreeSet<PathBuf>) {
     }
 
     let projects = project_dirs(workspaces);
-    let mut caches: BTreeSet<PathBuf> = projects.keys().cloned().collect();
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut caches: BTreeSet<PathBuf> = projects.keys().map(|p| canonical(p)).collect();
     let shared = env::var_os("SCCACHE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(user_config_dir)
         .or_else(|| probe.stats.as_ref().and_then(|s| s.local_dir.clone()));
-    caches.extend(shared.clone());
+    caches.extend(shared.as_deref().map(canonical));
     if projects.is_empty() || caches.len() < 2 {
         return;
     }
