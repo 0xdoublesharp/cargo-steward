@@ -12,25 +12,48 @@ export PATH="$fixture:$PATH" CARGO_LLVM_COV_TARGET_DIR="$fixture/output"
 cat > cargo <<'EOF'
 #!/bin/sh
 echo "$*"
-if [ "$2" = --locked ]; then exit "${TEST_STATUS:-0}"; fi
+if [ "$2" = --locked ]; then
+    if [ "${REQUIRE_UNCREATED:-0}" = 1 ] && [ -e "$CARGO_LLVM_COV_TARGET_DIR" ]; then
+        echo "target dir was created before cargo ran" >&2
+        exit 2
+    fi
+    exit "${TEST_STATUS:-0}"
+fi
 EOF
 printf '#!/bin/sh\necho rustc-test\n' > rustc
-chmod +x cargo rustc
+printf '#!/bin/sh\necho rustc-alt\n' > alt-rustc
+chmod +x cargo rustc alt-rustc
 
 fresh='llvm-cov --locked --json'
 warm='llvm-cov clean --locked --profraw-only
 llvm-cov --locked --no-clean --json'
 run() {
-    sh scripts/coverage.sh --json
+    sh scripts/coverage.sh "$@"
 }
-test "$(run)" = "$fresh"
-test "$(run)" = "$warm"
+test "$(REQUIRE_UNCREATED=1 run --json)" = "$fresh"
+test "$(run --json)" = "$warm"
+# Report-only flags keep the warm build.
+test "$(run --html)" = 'llvm-cov clean --locked --profraw-only
+llvm-cov --locked --no-clean --html'
+# Caller-supplied --locked and --no-clean are not duplicated.
+test "$(run --locked --no-clean --json)" = 'llvm-cov clean --locked --profraw-only
+llvm-cov --locked --no-clean --json'
+# Build/instrumentation flags and RUSTC changes force a clean rebuild.
+test "$(run --branch --json)" = 'llvm-cov --locked --branch --json'
+test "$(run --json)" = "$fresh"
+test "$(RUSTC="$fixture/alt-rustc" run --json)" = "$fresh"
+test "$(run --json)" = "$fresh"
 echo '# changed dependency' >> Cargo.lock
-test "$(run)" = "$fresh"
+test "$(run --json)" = "$fresh"
 touch tests/another.rs
-test "$(run)" = "$fresh"
-test "$(run)" = "$warm"
-if TEST_STATUS=1 run >/dev/null; then
+test "$(run --json)" = "$fresh"
+test "$(run --json)" = "$warm"
+# An explicit --no-clean when cold cleans profraws without stamping as clean.
+echo '# another dependency' >> Cargo.lock
+test "$(run --no-clean --json)" = 'llvm-cov clean --locked --profraw-only
+llvm-cov --locked --no-clean --json'
+test "$(run --json)" = "$fresh"
+if TEST_STATUS=1 run --json >/dev/null; then
     exit 1
 fi
-test "$(run)" = "$fresh"
+test "$(run --json)" = "$fresh"
