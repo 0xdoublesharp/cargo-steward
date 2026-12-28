@@ -402,12 +402,19 @@ impl Explanation {
             .map(|p| config::load_lenient(p).1)
             .unwrap_or_default();
         let cwd = env::current_dir()?;
+        let command = gate::command(&args).unwrap_or_else(|| "(none)".into());
+        let needs_routing = gate::needs_routing(&args);
         let plan = Plan::new(&config, &cwd, &args)
             .map(|mut plan| {
                 // With nothing to route the proxy skips finding the
                 // checkout; an explanation still names it.
                 if plan.namespace.git.is_none() && plan.namespace.repo.is_empty() {
                     plan.namespace = crate::proxy::route::Namespace::of(&plan.dir);
+                }
+                if !needs_routing {
+                    plan.skip = Some(format!(
+                        "`{command}` doesn't route build or temporary directories"
+                    ));
                 }
                 plan
             })
@@ -417,7 +424,6 @@ impl Explanation {
             })
             .map_err(|e| format!("{e:#}"));
         let me = this_exe();
-        let command = gate::command(&args).unwrap_or_else(|| "(none)".into());
         let planned = plan.as_ref().ok().map(|p| &p.plan);
         let limit = planned.and_then(|p| p.max_builds).filter(|&n| n > 0);
         let set = planned.map(|p| p.slots.clone()).unwrap_or_default();

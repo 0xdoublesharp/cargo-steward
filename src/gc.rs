@@ -1585,8 +1585,12 @@ pub fn remove_requested(
             ledger::peek(&paths)
         };
         // Leave unrelated records intact, including unreachable volumes.
+        let cargo_home = config::cargo_home();
         let mut registry = Registry::default();
-        for (path, info) in recorded.roots {
+        for (path, mut info) in recorded.roots {
+            info.workspaces
+                .retain(|w| !crate::wrapper::is_cargo_download_cache(w, cargo_home.as_deref()));
+            info.linked.retain(|w, _| info.workspaces.contains(w));
             let root = scan::find_root(&path).map(resolved_root).unwrap_or(path);
             registry.roots.entry(root).or_default().absorb(&info);
         }
@@ -1623,14 +1627,15 @@ pub fn remove_requested(
         }
     }
     let measured: Vec<BuildDir> = targets.iter().map(|(_, dir)| dir.clone()).collect();
-    let missing: Vec<_> = worktree_targets
-        .iter()
-        .map(|(_, root)| root)
-        .filter(|p| {
-            fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .filter_map(|p| Some((p, crate::proxy::routed_tmp_dir(&config, p)?)))
-        .collect();
+    let mut missing: Vec<(&PathBuf, PathBuf)> = Vec::new();
+    for (_, root) in worktree_targets {
+        if fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && let Some(tmp) = crate::proxy::routed_tmp_dir(&config, root)
+            && !missing.iter().any(|(_, seen)| seen == &tmp)
+        {
+            missing.push((root, tmp));
+        }
+    }
     let routed: Vec<_> = measured
         .iter()
         .filter_map(|d| crate::proxy::routed_tmp_dir(&config, &d.root))
@@ -1649,9 +1654,11 @@ pub fn remove_requested(
     for (kind, dir) in &targets {
         if worktree_targets.iter().any(|(_, root)| root == &dir.root)
             && dir.workspaces.iter().any(|workspace| {
-                !worktree_targets
-                    .iter()
-                    .any(|(worktree, root)| root == &dir.root && workspace.starts_with(worktree))
+                let resolved = crate::proxy::route::resolve(workspace);
+                !worktree_targets.iter().any(|(worktree, root)| {
+                    root == &dir.root
+                        && (workspace.starts_with(worktree) || resolved.starts_with(worktree))
+                })
             })
         {
             out.skipped.push(Skipped {

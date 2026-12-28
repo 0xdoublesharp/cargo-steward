@@ -96,9 +96,11 @@ pub fn command(args: &[OsString]) -> Option<String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         return None;
     }
-    command_args(args)
-        .first()
-        .map(|a| a.to_string_lossy().into_owned())
+    let cmd_args = command_args(args);
+    if matches!(cmd_args, [_, flag] if flag == "--version" || flag == "-V") {
+        return None;
+    }
+    cmd_args.first().map(|a| a.to_string_lossy().into_owned())
 }
 
 /// Subcommand and its arguments, without Cargo's leading global options.
@@ -440,7 +442,9 @@ mod tests {
             &["b"],
             &["nextest", "run"],
             &["install", "ripgrep"],
+            &["install", "--version", "0.2.7", "cargo-steward"],
             &["run", "--", "--help"],
+            &["run", "--", "--version"],
         ] {
             assert!(is_build(&os(build)), "{build:?}");
         }
@@ -450,6 +454,8 @@ mod tests {
             &["-V"],
             &["--list"],
             &["build", "--help"],
+            &["llvm-cov", "--version"],
+            &["clippy", "-V"],
             &["-h"],
             &["help", "build"],
             &["metadata", "--format-version", "1"],
@@ -480,6 +486,8 @@ mod tests {
             &["build", "--help"],
             &["help", "build"],
             &["version"],
+            &["llvm-cov", "--version"],
+            &["clippy", "-V"],
             &["--explain", "E0308"],
             &["steward", "status"],
             &["steward", "shim", "explain"],

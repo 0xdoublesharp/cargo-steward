@@ -442,11 +442,14 @@ pub fn routed_tmp_dir(config: &Config, build_dir: &Path) -> Option<PathBuf> {
     let key = build_dir.file_name()?;
     let namespace = build_dir.parent()?;
     let repo = namespace.file_name()?.to_str()?;
-    let label = repo.rsplit_once('-').map_or(repo, |(label, _)| label);
+    let label = proxy_repo_label(repo)?;
     let expand = |path: &Path| root(Path::new(&path.to_string_lossy().replace("{label}", label)));
     let same = |a: &Path, b: &Path| {
         a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
     };
+    let resolved_build = build_dir
+        .canonicalize()
+        .unwrap_or_else(|_| build_dir.to_path_buf());
     let pairs = std::iter::once((&config.target_root, &config.tmp_root))
         .chain(config.routes.iter().map(|r| (&r.target_root, &r.tmp_root)));
     for (target_root, tmp_root) in pairs {
@@ -457,9 +460,13 @@ pub fn routed_tmp_dir(config: &Config, build_dir: &Path) -> Option<PathBuf> {
             continue;
         };
         if namespace.parent().is_some_and(|p| same(p, &target_root)) {
+            let tmp_root = tmp_root.canonicalize().unwrap_or(tmp_root);
             let tmp = tmp_root.join(repo).join(key);
+            let resolved_tmp = tmp.canonicalize().unwrap_or_else(|_| tmp.clone());
             // Never the build directory itself, or anything holding it.
-            if !build_dir.starts_with(&tmp) && !tmp.starts_with(build_dir) {
+            if !resolved_build.starts_with(&resolved_tmp)
+                && !resolved_tmp.starts_with(&resolved_build)
+            {
                 return Some(tmp);
             }
         }
@@ -482,6 +489,7 @@ pub fn orphaned_tmp_dirs(config: &Config) -> Vec<(PathBuf, PathBuf)> {
             continue;
         };
         for (label, tmp_root) in label_roots(tmp_root) {
+            let tmp_root = tmp_root.canonicalize().unwrap_or(tmp_root);
             for repo in fs::read_dir(&tmp_root).into_iter().flatten().flatten() {
                 let name = repo.file_name().to_string_lossy().into_owned();
                 let Some(repo_label) = proxy_repo_label(&name) else {
@@ -499,6 +507,7 @@ pub fn orphaned_tmp_dirs(config: &Config) -> Vec<(PathBuf, PathBuf)> {
                 if !target_root.is_dir() {
                     continue;
                 }
+                let target_root = target_root.canonicalize().unwrap_or(target_root);
                 for key in crate::fsutil::subdirs(&repo.path()) {
                     let Some(key_name) = key.file_name() else {
                         continue;
@@ -563,17 +572,11 @@ fn label_roots(setting: &Path) -> Vec<(Option<String>, PathBuf)> {
     };
     let parent: PathBuf = parts[..at].iter().collect();
     let pattern = parts[at].to_string_lossy().into_owned();
-    let Some((prefix, suffix)) = pattern.split_once("{label}") else {
-        return Vec::new();
-    };
     let mut roots = Vec::new();
     for name in crate::fsutil::subdirs(&parent)
         .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
     {
-        let Some(label) = name
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(suffix))
-        else {
+        let Some(label) = extract_label(&pattern, &name) else {
             continue;
         };
         if label.is_empty()
@@ -589,6 +592,29 @@ fn label_roots(setting: &Path) -> Vec<(Option<String>, PathBuf)> {
         }
     }
     roots
+}
+
+/// Extracts `{label}` from one path component `name` matching `pattern`,
+/// including when `{label}` appears more than once in the same component.
+fn extract_label<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    let segments: Vec<&str> = pattern.split("{label}").collect();
+    let count = segments.len().checked_sub(1)?;
+    if count == 0 {
+        return None;
+    }
+    let prefix = segments[0];
+    let suffix = segments[count];
+    if count == 1 {
+        return name.strip_prefix(prefix)?.strip_suffix(suffix);
+    }
+    let fixed_len: usize = segments.iter().map(|s| s.len()).sum();
+    let variable = name.len().checked_sub(fixed_len)?;
+    if variable % count != 0 {
+        return None;
+    }
+    let label_len = variable / count;
+    let label = name.get(prefix.len()..prefix.len() + label_len)?;
+    (pattern.replace("{label}", label) == name).then_some(label)
 }
 
 /// Works out the routing, creates the directories, seeds a new worktree's
@@ -646,7 +672,11 @@ fn workspace_root(dir: &Path) -> Option<PathBuf> {
         let Ok(text) = fs::read_to_string(ancestor.join("Cargo.toml")) else {
             continue;
         };
-        if text.lines().any(|l| l.trim() == "[workspace]") {
+        if text.contains("workspace")
+            && text
+                .parse::<toml::Table>()
+                .is_ok_and(|doc| doc.contains_key("workspace"))
+        {
             return Some(ancestor.to_path_buf());
         }
         nearest.get_or_insert_with(|| ancestor.to_path_buf());
@@ -1315,8 +1345,9 @@ mod tests {
             at("/big/cargo/big-0123456789/main"),
             Some("/big/tmp/big-0123456789/main".into())
         );
-        // Not under a target root, or a root without a tmp-root: nothing.
+        // Not under a target root, non-proxy directory names, or a root without a tmp-root: nothing.
         assert_eq!(at("/w/proj/target"), None);
+        assert_eq!(at("/big/cargo/manual-build/main"), None);
         let no_tmp = Config {
             target_root: Some("/s/cargo".into()),
             ..Config::default()
@@ -1325,25 +1356,88 @@ mod tests {
             routed_tmp_dir(&no_tmp, Path::new("/s/cargo/r-0123456789/main")),
             None
         );
+
+        // Symlinked tmp-root ancestors resolve to canonical paths so cleanup accepts them,
+        // and overlapping target/tmp aliases are rejected.
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(real.join("cargo/repo-0123456789/wt")).unwrap();
+        fs::create_dir_all(real.join("tmp/repo-0123456789/wt")).unwrap();
+        let link = real.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let aliased = Config {
+            target_root: Some(link.join("cargo")),
+            tmp_root: Some(link.join("tmp")),
+            ..Config::default()
+        };
+        assert_eq!(
+            routed_tmp_dir(&aliased, &real.join("cargo/repo-0123456789/wt")),
+            Some(real.join("tmp/repo-0123456789/wt"))
+        );
+        let same_alias = Config {
+            target_root: Some(real.join("cargo")),
+            tmp_root: Some(link.join("cargo")),
+            ..Config::default()
+        };
+        assert_eq!(
+            routed_tmp_dir(&same_alias, &real.join("cargo/repo-0123456789/wt")),
+            None
+        );
     }
 
     #[test]
     fn discovery_matches_labels_embedded_in_a_directory_name() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
-        for dir in ["cache-a-build/a", "cache-b-build/a", "other-a-build/a"] {
+        for dir in [
+            "cache-a-build/a",
+            "cache-b-build/a",
+            "other-a-build/a",
+            "pair-foo-foo/sub",
+            "pair-foo-bar/sub",
+        ] {
             fs::create_dir_all(base.join(dir)).unwrap();
         }
         let config = Config {
             target_root: Some(base.join("cache-{label}-build/{label}")),
             tmp_root: Some(base.join("cache-{label}-build")),
+            routes: vec![config::Route {
+                path: base.join("w"),
+                additional_paths: vec![],
+                target_root: Some(base.join("pair-{label}-{label}/sub")),
+                tmp_root: None,
+                max_builds: None,
+                force: false,
+            }],
             ..Config::default()
         };
-        assert_eq!(target_roots(&config), [base.join("cache-a-build/a")]);
+        assert_eq!(
+            target_roots(&config),
+            [base.join("cache-a-build/a"), base.join("pair-foo-foo/sub")]
+        );
         assert_eq!(
             tmp_roots(&config),
             [base.join("cache-a-build"), base.join("cache-b-build")]
         );
+    }
+
+    #[test]
+    fn workspace_root_recognizes_commented_and_dotted_workspace_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let commented = base.join("commented");
+        fs::create_dir_all(commented.join("crates/a")).unwrap();
+        fs::write(
+            commented.join("Cargo.toml"),
+            "[workspace] # root\nmembers = [\"crates/a\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            commented.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\n",
+        )
+        .unwrap();
+        assert_eq!(workspace_root(&commented.join("crates/a")), Some(commented));
     }
 
     #[test]

@@ -1197,3 +1197,65 @@ fn temporary_parent_cannot_bypass_interrupted_trash_protection() {
     f.steward(&["gc", "--apply"]);
     assert!(!trash.exists());
 }
+
+#[test]
+fn retirement_ignores_cargo_cache_and_self_aliases_and_cleans_symlinked_tmp_root() {
+    let (f, wt, build, tmp) = retirement_fixture();
+    // Point target-root and tmp-root through a symlinked ancestor (like `/var` on macOS).
+    let link = f.root.join("vol-link");
+    std::os::unix::fs::symlink(&f.root, &link).unwrap();
+    fs::write(
+        f.home.join("config.toml"),
+        format!(
+            "scan-roots = [{:?}]\ntarget-root = {:?}\ntmp-root = {:?}\n",
+            f.root,
+            link.join("cargo"),
+            link.join("tmp")
+        ),
+    )
+    .unwrap();
+    f.build_dir(
+        build.strip_prefix(&f.root).unwrap().to_str().unwrap(),
+        Duration::ZERO,
+    );
+    // Record the worktree through a symlink alias plus a Cargo download cache entry.
+    let wt_alias = f.root.join("wt-alias");
+    std::os::unix::fs::symlink(&wt, &wt_alias).unwrap();
+    let cargo_home = f.root.join("cargo-home");
+    let registry_crate = cargo_home.join("registry/src/index/dep-1.0.0");
+    fs::create_dir_all(&registry_crate).unwrap();
+    record(&f, &[(&build, &[wt_alias, registry_crate])]);
+
+    let out = Command::new(BIN)
+        .args([
+            "remove",
+            "--worktree",
+            wt.to_str().unwrap(),
+            "--apply",
+            "--json",
+        ])
+        .env("CARGO_STEWARD_HOME", &f.home)
+        .env("CARGO_HOME", &cargo_home)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let doc = json_document(&out.stdout);
+    assert!(doc["skipped"].as_array().unwrap().is_empty(), "{doc}");
+    assert!(!build.exists(), "{doc}");
+    assert!(!tmp.exists(), "{doc}");
+
+    // Duplicate --worktree flags for a missing build dir only plan one tmp cleanup.
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("leftover"), "x").unwrap();
+    let (preview, _) = f.steward_json(&[
+        "remove",
+        "--worktree",
+        wt.to_str().unwrap(),
+        "--worktree",
+        wt.to_str().unwrap(),
+    ]);
+    assert_eq!(preview["actions"].as_array().unwrap().len(), 1, "{preview}");
+}

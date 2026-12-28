@@ -210,10 +210,32 @@ pub fn own_args(args: &[OsString]) -> &[OsString] {
     &args[..end]
 }
 
-/// The directory a command works in: the directory of `--manifest-path`
-/// when given, else `cwd`. Resolved.
+/// The directory a command works in: `-C <DIR>` global options applied first,
+/// then the directory of `--manifest-path` when given, else `cwd`. Resolved.
 pub fn command_dir(cwd: &Path, args: &[OsString]) -> PathBuf {
-    let mut iter = own_args(args).iter();
+    let own = own_args(args);
+    let mut base = resolve(cwd);
+    let mut global = own.iter();
+    while let Some(arg) = global.next() {
+        let bytes = arg.as_bytes();
+        if arg == "-C" {
+            if let Some(dir) = global.next() {
+                base = resolve(&base.join(dir));
+            }
+        } else if let Some(rest) = bytes.strip_prefix(b"-C") {
+            if !rest.is_empty() {
+                base = resolve(&base.join(OsStr::from_bytes(rest)));
+            }
+        } else if matches!(
+            arg.to_str(),
+            Some("--config" | "--color" | "-Z" | "--explain")
+        ) {
+            global.next();
+        } else if !bytes.starts_with(b"+") && !bytes.starts_with(b"-") {
+            break;
+        }
+    }
+    let mut iter = own.iter();
     while let Some(arg) = iter.next() {
         let manifest = if arg == "--manifest-path" {
             iter.next().map(PathBuf::from)
@@ -223,13 +245,13 @@ pub fn command_dir(cwd: &Path, args: &[OsString]) -> PathBuf {
                 .map(|v| PathBuf::from(OsStr::from_bytes(v)))
         };
         if let Some(manifest) = manifest {
-            let path = resolve(&cwd.join(manifest));
+            let path = resolve(&base.join(manifest));
             if let Some(parent) = path.parent() {
                 return parent.to_path_buf();
             }
         }
     }
-    resolve(cwd)
+    base
 }
 
 /// Resolves symlinks like Python's `Path.resolve()`: as far as the path
@@ -293,7 +315,10 @@ pub fn target_dir_chosen(
             continue;
         }
         let cargo_dir = dir.join(".cargo");
-        if cargo_home.as_deref() == Some(cargo_dir.as_path()) {
+        if cargo_home
+            .as_deref()
+            .is_some_and(|h| h == cargo_dir.as_path() || crate::fsutil::same_file(&cargo_dir, h))
+        {
             continue;
         }
         for name in ["config.toml", "config"] {
@@ -541,6 +566,29 @@ mod tests {
         assert_eq!(command_dir(&cwd, &os(&["build", "--manifest-path"])), cwd);
         // A manifest path with no parent directory is skipped.
         assert_eq!(command_dir(&cwd, &os(&["build", "--manifest-path=/"])), cwd);
+        // Global `-C <dir>` changes directory before `--manifest-path`.
+        assert_eq!(
+            command_dir(&cwd, &os(&["-C", "b", "build"])),
+            root.join("a/b")
+        );
+        assert_eq!(command_dir(&cwd, &os(&["-Cb", "build"])), root.join("a/b"));
+        assert_eq!(
+            command_dir(
+                &root,
+                &os(&[
+                    "-Z",
+                    "unstable-options",
+                    "-C",
+                    "a",
+                    "build",
+                    "--manifest-path",
+                    "b/Cargo.toml"
+                ])
+            ),
+            root.join("a/b")
+        );
+        // `-C` after the subcommand isn't Cargo's global directory option.
+        assert_eq!(command_dir(&cwd, &os(&["rustc", "-C", "b"])), cwd);
     }
 
     #[test]
@@ -602,9 +650,15 @@ mod tests {
         )
         .unwrap();
         assert!(target_dir_chosen(&os(&["build"]), none, &[&ws], None).is_some());
-        // ...unless it's CARGO_HOME's machine-wide config.
+        // ...unless it's CARGO_HOME's machine-wide config (even via symlink).
         assert_eq!(
             target_dir_chosen(&os(&["build"]), none, &[&ws], Some(&root.join("ws/.cargo"))),
+            None
+        );
+        let linked_home = root.join("linked-cargo-home");
+        std::os::unix::fs::symlink(root.join("ws/.cargo"), &linked_home).unwrap();
+        assert_eq!(
+            target_dir_chosen(&os(&["build"]), none, &[&ws], Some(&linked_home)),
             None
         );
     }

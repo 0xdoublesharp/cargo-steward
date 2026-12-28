@@ -1674,3 +1674,62 @@ fn finds_build_dirs_under_the_proxys_target_roots() {
         .collect();
     assert_eq!(found, [dir.display().to_string()], "{doc}");
 }
+
+#[test]
+fn explain_reports_unrouted_for_meta_commands() {
+    let env = Env::new();
+    let work = env.root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    env.config(&format!(
+        "target-root = {:?}\ntmp-root = {:?}\n",
+        env.root.join("targets").display().to_string(),
+        env.root.join("tmps").display().to_string()
+    ));
+    for args in [
+        &["--", "--version"][..],
+        &["--", "llvm-cov", "--version"],
+        &["--", "steward", "status"],
+    ] {
+        let doc = env.explain_json(&work, args);
+        assert_eq!(doc["target_dir"]["routed"], false, "{args:?}: {doc}");
+        assert_eq!(doc["tmp_dir"]["routed"], false, "{args:?}: {doc}");
+        assert_eq!(doc["seed"]["status"], "nothing_routed", "{args:?}: {doc}");
+    }
+}
+
+#[test]
+fn wrapper_records_v2_binary_costs_and_stats_preserves_counts_through_symlink() {
+    let env = Env::new();
+    let target = env.root.join("target");
+    let unit = target.join("debug/build/app/0123456789abcdef");
+    let out_dir = unit.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(unit.join("fingerprint")).unwrap();
+    fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+    let rustc = fake_rustc(&env.root, "exit 0");
+    // Cargo 1.100+ v2 binaries omit `-C extra-filename`.
+    env.ok(&mut env.cmd(
+        &env.root,
+        &[
+            rustc.to_str().unwrap(),
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ],
+    ));
+    assert!(
+        out_dir
+            .join(".cargo-steward-0123456789abcdef.json")
+            .is_file()
+    );
+    let link = env.root.join("target-link");
+    symlink(&target, &link).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(
+        &env.ok(&mut env.cmd(&env.root, &["stats", link.to_str().unwrap(), "--json"])),
+    )
+    .unwrap();
+    assert_eq!(doc["units"][0]["observation"]["calls"], 1, "{doc}");
+}

@@ -31,8 +31,28 @@ pub struct Observation {
 }
 
 pub fn path(out: &Path, extra: Option<&str>) -> Option<PathBuf> {
-    let hash = extra?.strip_prefix('-')?;
-    scan::is_hash(hash).then(|| out.join(format!("{PREFIX}{hash}.json")))
+    let hash = extra
+        .and_then(|e| e.strip_prefix('-'))
+        .filter(|h| scan::is_hash(h))
+        .or_else(|| v2_out_hash(out))?;
+    Some(out.join(format!("{PREFIX}{hash}.json")))
+}
+
+/// Cargo 1.100+ v2 layout places binaries and build scripts in
+/// `<profile>/build/<pkg>/<16-hex-hash>/out/` without `-C extra-filename`.
+fn v2_out_hash(out: &Path) -> Option<&str> {
+    if out.file_name().and_then(|n| n.to_str()) != Some("out") {
+        return None;
+    }
+    let unit = out.parent()?;
+    let hash = unit.file_name()?.to_str()?;
+    let build = unit.parent()?.parent()?;
+    (scan::is_hash(hash) && build.file_name().and_then(|n| n.to_str()) == Some("build"))
+        .then_some(hash)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || fsutil::same_file(a, b)
 }
 
 /// Bounded, no-follow reads: build output may contain arbitrary files.
@@ -66,7 +86,7 @@ pub fn record(
     cpu_ms: Option<u64>,
 ) {
     let mut observation = read(path).unwrap_or_default();
-    if observation.output_dir != out {
+    if !same_dir(&observation.output_dir, out) {
         // A seeded build retains cost estimates, but not the producer's
         // invocation/queue counters as observations of this checkout.
         observation.calls = 0;
@@ -162,7 +182,7 @@ pub fn in_dir(dir: &Path) -> Vec<(PathBuf, Observation)> {
         .filter(|(name, _)| name.starts_with(PREFIX) && name.ends_with(".json"))
         .filter_map(|(_, path)| {
             let mut observation = read(&path)?;
-            if observation.output_dir != dir {
+            if !same_dir(&observation.output_dir, dir) {
                 observation.calls = 0;
                 observation.execution_ms = 0;
                 observation.queue_ms = 0;
@@ -339,6 +359,57 @@ mod tests {
             (1, 4, 0, 50)
         );
         assert_eq!(o.max_rss_bytes, Some(500));
+    }
+
+    #[test]
+    fn v2_layout_out_dirs_resolve_cost_paths_without_extra_filename() {
+        let out = Path::new("/t/debug/build/app/0123456789abcdef/out");
+        assert_eq!(
+            path(out, None),
+            Some(out.join(".cargo-steward-0123456789abcdef.json"))
+        );
+        // Non-v2 `out` directories without a 16-hex unit hash under `build/`.
+        assert_eq!(path(Path::new("/t/debug/deps"), None), None);
+        assert_eq!(
+            path(Path::new("/t/debug/other/app/0123456789abcdef/out"), None),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_paths_keep_recorded_counters_when_reading_stats() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().canonicalize().unwrap().join("real");
+        let link = temp.path().join("link");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let name = ".cargo-steward-0123456789abcdef.json";
+        record(
+            &real.join(name),
+            "app",
+            &real,
+            Duration::from_millis(50),
+            Duration::from_millis(4),
+            Some(400),
+            Some(20),
+        );
+        let via_link = in_dir(&link);
+        assert_eq!(via_link[0].1.calls, 1);
+        assert_eq!(via_link[0].1.execution_ms, 50);
+        // Recording through the alias continues accumulating instead of resetting.
+        record(
+            &link.join(name),
+            "app",
+            &link,
+            Duration::from_millis(10),
+            Duration::ZERO,
+            None,
+            Some(5),
+        );
+        let after = in_dir(&real);
+        assert_eq!(after[0].1.calls, 2);
+        assert_eq!(after[0].1.execution_ms, 60);
     }
 
     #[test]

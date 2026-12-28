@@ -381,6 +381,16 @@ pub(crate) fn seed_best(
         })
     };
     let target = std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf());
+    // Follow a symlink pointing to an existing directory (e.g. `<worktree>/target`
+    // linked to a scratch volume) so cloning checks the real volume and replaces
+    // the destination directory instead of failing with ENOTDIR on the symlink.
+    let target = if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink())
+        && target.is_dir()
+    {
+        target.canonicalize().unwrap_or(target)
+    } else {
+        target
+    };
     let resolved = target.canonicalize().unwrap_or_else(|_| target.clone());
     let mut usable: Vec<(usize, PathBuf)> = Vec::new();
     let mut same = false;
@@ -627,6 +637,36 @@ mod tests {
         );
         if matches!(outcome, Outcome::Seeded(_)) {
             assert!(target.join(".rustc_info.json").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seeds_through_a_symlinked_target_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let base = root.join("main/target");
+        build_dir(&base);
+
+        // Symlink to an existing empty directory.
+        let dest = root.join("scratch/wt-empty");
+        fs::create_dir_all(&dest).unwrap();
+        let link = root.join("wt/target");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dest, &link).unwrap();
+        let outcome = seed_dir(&link, &base, Duration::ZERO).unwrap();
+        assert!(
+            matches!(outcome, Outcome::Seeded(_) | Outcome::Unsupported),
+            "{outcome:?}"
+        );
+        if matches!(outcome, Outcome::Seeded(_)) {
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(dest.join(".rustc_info.json").exists());
         }
     }
 

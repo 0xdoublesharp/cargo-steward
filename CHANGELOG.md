@@ -6,9 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Merge build paths that resolve to the same directory. Discovery counts
-  the build once, and worktree removal checks all recorded owners.
-- Find target and temporary roots with a prefix or suffix around `{label}`.
+- Merge build paths that resolve to the same directory across discovery,
+  worktree removal, and `doctor` system-disk checks; filter Cargo download
+  caches and resolve workspace aliases during `remove --worktree`, and
+  deduplicate repeated `--worktree` targets.
+- Resolve symlinked `tmp-root` ancestors when mapping routed and orphaned
+  temporary directories, and require proxy-formatted repository names in
+  `routed_tmp_dir`.
+- Record per-unit compile cost and peak RSS observations for Cargo 1.100+ v2
+  binaries and build scripts that omit `-C extra-filename`, and preserve
+  `stats` counters when queried through symlinked or relative target paths.
+- Handle `kevent` `EV_ERROR` responses on macOS so non-`ESRCH` registration
+  errors fall back to normal polling instead of spinning.
+- Avoid routing or taking build slots for `<subcommand> --version`/`-V`,
+  align `shim explain` with proxy non-routed commands, honor Cargo's global
+  `-C <dir>` flag and symlinked `CARGO_HOME` in routing, and parse commented
+  or dotted `[workspace]` headers when linking `target`.
+- Follow symlinks pointing to existing empty target directories during `seed`.
+- Prevent integer truncation from biasing small unmeasured units to zero
+  cost in `ci trim`'s dependency-aware eviction.
+- Fix `doctor` handling of `rust-toolchain.toml` files without a `channel`,
+  empty uninstall hints for linked-only toolchains, symlinked scan roots and
+  `SCCACHE_DIR` aliases, and `skill` deduplication before `skills/` exists.
+- Avoid duplicate `--locked`/`--no-clean` flags, account for build flags and
+  `$RUSTC`, and avoid pre-creating `CARGO_LLVM_COV_TARGET_DIR` before Cargo
+  in `scripts/coverage.sh`.
+- Find target and temporary roots with a prefix, suffix, or repeated
+  `{label}` in a path component.
 - Stop waiting for the full doctor timeout when a background process
   inherits a finished probe's output pipe.
 
