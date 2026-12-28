@@ -4,6 +4,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-28
+
+### Added
+
+- Install and verify the Cargo Steward operations guide alongside the
+  agent skill (`cargo steward skill install`).
+
 ### Fixed
 
 - Merge build paths that resolve to the same directory across discovery,
@@ -35,6 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `{label}` in a path component.
 - Stop waiting for the full doctor timeout when a background process
   inherits a finished probe's output pipe.
+- Update `serde` past yanked `1.0.229` to `1.0.230`.
 
 ### Changed
 
