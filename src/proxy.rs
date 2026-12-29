@@ -444,12 +444,8 @@ pub fn routed_tmp_dir(config: &Config, build_dir: &Path) -> Option<PathBuf> {
     let repo = namespace.file_name()?.to_str()?;
     let label = proxy_repo_label(repo)?;
     let expand = |path: &Path| root(Path::new(&path.to_string_lossy().replace("{label}", label)));
-    let same = |a: &Path, b: &Path| {
-        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    };
-    let resolved_build = build_dir
-        .canonicalize()
-        .unwrap_or_else(|_| build_dir.to_path_buf());
+    let same = |a: &Path, b: &Path| a == b || route::resolve(a) == route::resolve(b);
+    let resolved_build = route::resolve(build_dir);
     let pairs = std::iter::once((&config.target_root, &config.tmp_root))
         .chain(config.routes.iter().map(|r| (&r.target_root, &r.tmp_root)));
     for (target_root, tmp_root) in pairs {
@@ -460,9 +456,9 @@ pub fn routed_tmp_dir(config: &Config, build_dir: &Path) -> Option<PathBuf> {
             continue;
         };
         if namespace.parent().is_some_and(|p| same(p, &target_root)) {
-            let tmp_root = tmp_root.canonicalize().unwrap_or(tmp_root);
+            let tmp_root = route::resolve(&tmp_root);
             let tmp = tmp_root.join(repo).join(key);
-            let resolved_tmp = tmp.canonicalize().unwrap_or_else(|_| tmp.clone());
+            let resolved_tmp = route::resolve(&tmp);
             // Never the build directory itself, or anything holding it.
             if !resolved_build.starts_with(&resolved_tmp)
                 && !resolved_tmp.starts_with(&resolved_build)
@@ -1381,6 +1377,11 @@ mod tests {
         };
         assert_eq!(
             routed_tmp_dir(&same_alias, &real.join("cargo/repo-0123456789/wt")),
+            None
+        );
+        // Missing build directories under a symlinked ancestor still detect overlap.
+        assert_eq!(
+            routed_tmp_dir(&same_alias, &link.join("cargo/repo-0123456789/missing")),
             None
         );
     }

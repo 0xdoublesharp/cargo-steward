@@ -323,12 +323,13 @@ impl UnitExe {
             return false;
         }
         // A non-hardlinked copy of the same size inside another Cargo build
-        // directory belongs to that build directory (for example, another
-        // worktree of the same crate), not this unit.
-        if let (Some(ours), Some(theirs)) = (
-            self.build_root(),
-            process.exe.parent().and_then(canonical_build_root),
-        ) && ours != theirs
+        // directory that holds its own matching build unit belongs to that
+        // build directory (for example, another worktree of the same crate),
+        // not this unit. Copies uplifted across volumes into a separate
+        // `target-dir` (under `build.build-dir`) have no matching unit there
+        // and stay protected.
+        if let Some(ours) = self.build_root()
+            && owned_by_other_build_dir(ours, &process.exe, &meta, &self.crate_name)
         {
             return false;
         }
@@ -345,6 +346,118 @@ impl UnitExe {
 fn canonical_build_root(dir: &Path) -> Option<PathBuf> {
     let root = crate::scan::find_root(dir)?;
     Some(root.canonicalize().unwrap_or(root))
+}
+
+/// Whether `exe` belongs to a different Cargo build directory than `ours`:
+/// either directly inside that directory's unit outputs, or uplifted from a
+/// matching build unit in that same profile.
+fn owned_by_other_build_dir(
+    ours: &Path,
+    exe: &Path,
+    exe_meta: &fs::Metadata,
+    crate_name: &str,
+) -> bool {
+    let Some(proc_dir) = exe.parent() else {
+        return false;
+    };
+    let Some(theirs) = canonical_build_root(proc_dir) else {
+        return false;
+    };
+    if theirs == ours {
+        return false;
+    }
+    let is_legacy_unit_dir = proc_dir.file_name().is_some_and(|n| n == "deps")
+        && proc_dir
+            .parent()
+            .is_some_and(|p| p.join(".fingerprint").is_dir());
+    let is_v2_unit_dir = proc_dir.file_name().is_some_and(|n| n == "out")
+        && proc_dir.parent().is_some_and(|unit| {
+            unit.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::scan::is_hash)
+                && unit.join("fingerprint").is_dir()
+        });
+    if is_legacy_unit_dir || is_v2_unit_dir {
+        return true;
+    }
+    let profile = if proc_dir.file_name().is_some_and(|n| n == "examples") {
+        let Some(parent) = proc_dir.parent() else {
+            return false;
+        };
+        parent
+    } else {
+        proc_dir
+    };
+    owned_by_profile(profile, exe, exe_meta, crate_name)
+}
+
+/// Whether `profile` holds a build-unit executable matching `exe_path` (either
+/// hard-linked to it, or the same size and not stale relative to `exe_path`).
+fn owned_by_profile(
+    profile: &Path,
+    exe_path: &Path,
+    exe_meta: &fs::Metadata,
+    crate_name: &str,
+) -> bool {
+    use std::time::Duration;
+    let matches_unit = |path: &Path| -> bool {
+        if path == exe_path {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        if meta.dev() == exe_meta.dev() && meta.ino() == exe_meta.ino() {
+            return true;
+        }
+        if meta.len() != exe_meta.len() {
+            return false;
+        }
+        match (meta.modified(), exe_meta.modified()) {
+            (Ok(unit_time), Ok(exe_time)) => exe_time
+                .duration_since(unit_time)
+                .ok()
+                .is_none_or(|age| age <= Duration::from_secs(5)),
+            _ => false,
+        }
+    };
+    let matches_legacy_unit_name = |name: &str| -> bool {
+        let Some((stem, hash)) = name.rsplit_once('-') else {
+            return false;
+        };
+        crate::scan::is_hash(hash) && normalize(stem.as_bytes()) == crate_name
+    };
+
+    if profile.join(".fingerprint").is_dir() {
+        for sub in ["deps", "examples"] {
+            for (name, path) in crate::fsutil::entries(&profile.join(sub)) {
+                if matches_legacy_unit_name(&name) && matches_unit(&path) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let build = profile.join("build");
+    if build.is_dir() {
+        for (_, pkg) in crate::fsutil::entries(&build) {
+            for (hash, unit) in crate::fsutil::entries(&pkg) {
+                if !crate::scan::is_hash(&hash) || !unit.join("fingerprint").is_dir() {
+                    continue;
+                }
+                for (name, path) in crate::fsutil::entries(&unit.join("out")) {
+                    if normalize(name.as_bytes()) == crate_name && matches_unit(&path) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// A name with `-` read as `_`, as cargo turns target names into crate
@@ -456,12 +569,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ignores_same_sized_binary_in_another_build_dir() {
+        use std::time::{Duration, SystemTime};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let build_a = root.join("wt-a/target");
         let build_b = root.join("wt-b/target");
         fs::create_dir_all(build_a.join("debug/deps")).unwrap();
-        fs::create_dir_all(build_b.join("debug")).unwrap();
+        fs::create_dir_all(build_b.join("debug/.fingerprint")).unwrap();
+        fs::create_dir_all(build_b.join("debug/deps")).unwrap();
         fs::write(build_a.join(".rustc_info.json"), "{}").unwrap();
         fs::write(build_b.join(".rustc_info.json"), "{}").unwrap();
 
@@ -469,13 +584,82 @@ mod tests {
         fs::write(&exe_a, "same-bytes").unwrap();
         let unit = UnitExe::new(&build_a.join("debug/deps"), "app-0123456789abcdef");
 
-        // Same-sized copy in another worktree's build directory does not match.
+        // Same-sized binary in another worktree's legacy build directory with
+        // its own matching unit executable does not match.
+        let other_unit = build_b.join("debug/deps/app-fedcba9876543210");
         let other = build_b.join("debug/app");
+        fs::write(&other_unit, "same-bytes").unwrap();
         fs::write(&other, "same-bytes").unwrap();
         assert!(
             Running::of(vec![process(9, &other)])
                 .started_from(&unit)
                 .is_none()
+        );
+        // Same-sized direct unit executable in another build directory does not match.
+        let other_direct = build_b.join("debug/deps/app-0123456789abcdef");
+        fs::write(&other_direct, "same-bytes").unwrap();
+        assert!(
+            Running::of(vec![process(9, &other_direct)])
+                .started_from(&unit)
+                .is_none()
+        );
+
+        // Same-sized binary in another worktree's Cargo 1.100+ v2 build directory
+        // with its own matching unit executable does not match.
+        let build_v2 = root.join("wt-v2/target");
+        let v2_unit = build_v2.join("debug/build/app/1111111111111111");
+        fs::create_dir_all(v2_unit.join("fingerprint")).unwrap();
+        fs::create_dir_all(v2_unit.join("out")).unwrap();
+        fs::write(build_v2.join(".rustc_info.json"), "{}").unwrap();
+        fs::write(v2_unit.join("out/app"), "same-bytes").unwrap();
+        let v2_uplifted = build_v2.join("debug/app");
+        fs::write(&v2_uplifted, "same-bytes").unwrap();
+        assert!(
+            Running::of(vec![process(9, &v2_uplifted)])
+                .started_from(&unit)
+                .is_none()
+        );
+
+        // Separate `build.build-dir` across volumes: Cargo tags the workspace
+        // artifact `target-dir` with CACHEDIR.TAG and copies the uplifted
+        // executable there without any build units. It must stay protected.
+        let artifact_target = root.join("workspace/target");
+        fs::create_dir_all(artifact_target.join("debug")).unwrap();
+        fs::write(
+            artifact_target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let copied_artifact = artifact_target.join("debug/app");
+        fs::write(&copied_artifact, "same-bytes").unwrap();
+        assert!(
+            Running::of(vec![process(9, &copied_artifact)])
+                .started_from(&unit)
+                .is_some()
+        );
+
+        // A stale `target-dir` left behind before switching to `build.build-dir`
+        // (old `.rustc_info.json` and stale unit executable) must also stay
+        // protected when Cargo copies a fresh artifact into it.
+        let stale_target = root.join("stale/target");
+        fs::create_dir_all(stale_target.join("debug/.fingerprint")).unwrap();
+        fs::create_dir_all(stale_target.join("debug/deps")).unwrap();
+        fs::write(stale_target.join(".rustc_info.json"), "{}").unwrap();
+        let stale_unit = stale_target.join("debug/deps/app-aaaaaaaaaaaaaaaa");
+        fs::write(&stale_unit, "same-bytes").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(300);
+        fs::File::options()
+            .write(true)
+            .open(&stale_unit)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fresh_copy = stale_target.join("debug/app");
+        fs::write(&fresh_copy, "same-bytes").unwrap();
+        assert!(
+            Running::of(vec![process(9, &fresh_copy)])
+                .started_from(&unit)
+                .is_some()
         );
 
         // Uplifted copy in the same build directory still matches, even via a symlink.
