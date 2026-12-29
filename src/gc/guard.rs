@@ -391,8 +391,10 @@ fn owned_by_other_build_dir(
     owned_by_profile(profile, exe, exe_meta, crate_name)
 }
 
-/// Whether `profile` holds a build-unit executable matching `exe_path` (either
-/// hard-linked to it, or the same size and not stale relative to `exe_path`).
+/// Whether `profile` holds a build unit matching `exe_path`: either a unit
+/// executable (hard-linked, or same size and fresh relative to `exe_path`) or
+/// a fresh target fingerprint (which stays intact even while `rustc` is
+/// mid-link replacing the unit executable).
 fn owned_by_profile(
     profile: &Path,
     exe_path: &Path,
@@ -400,6 +402,13 @@ fn owned_by_profile(
     crate_name: &str,
 ) -> bool {
     use std::time::Duration;
+    let is_fresh = |time: std::time::SystemTime| -> bool {
+        exe_meta
+            .modified()
+            .ok()
+            .and_then(|exe_time| exe_time.duration_since(time).ok())
+            .is_none_or(|age| age <= Duration::from_secs(5))
+    };
     let matches_unit = |path: &Path| -> bool {
         if path == exe_path {
             return false;
@@ -413,16 +422,7 @@ fn owned_by_profile(
         if meta.dev() == exe_meta.dev() && meta.ino() == exe_meta.ino() {
             return true;
         }
-        if meta.len() != exe_meta.len() {
-            return false;
-        }
-        match (meta.modified(), exe_meta.modified()) {
-            (Ok(unit_time), Ok(exe_time)) => exe_time
-                .duration_since(unit_time)
-                .ok()
-                .is_none_or(|age| age <= Duration::from_secs(5)),
-            _ => false,
-        }
+        meta.len() == exe_meta.len() && meta.modified().is_ok_and(is_fresh)
     };
     let matches_legacy_unit_name = |name: &str| -> bool {
         let Some((stem, hash)) = name.rsplit_once('-') else {
@@ -430,8 +430,25 @@ fn owned_by_profile(
         };
         crate::scan::is_hash(hash) && normalize(stem.as_bytes()) == crate_name
     };
+    let bin_file = exe_path.file_name().and_then(|n| n.to_str());
+    let fingerprint_fresh = |fp_dir: &Path, pkg_matches: bool| -> bool {
+        let mut target_matches = pkg_matches;
+        let mut newest = fs::metadata(fp_dir).and_then(|m| m.modified()).ok();
+        for (name, path) in crate::fsutil::entries(fp_dir) {
+            if let Some(bin) = bin_file
+                && (name == format!("bin-{bin}") || name == format!("example-{bin}"))
+            {
+                target_matches = true;
+            }
+            if let Ok(t) = fs::metadata(&path).and_then(|m| m.modified()) {
+                newest = Some(newest.map_or(t, |cur| cur.max(t)));
+            }
+        }
+        target_matches && newest.is_some_and(is_fresh)
+    };
 
-    if profile.join(".fingerprint").is_dir() {
+    let fp_root = profile.join(".fingerprint");
+    if fp_root.is_dir() {
         for sub in ["deps", "examples"] {
             for (name, path) in crate::fsutil::entries(&profile.join(sub)) {
                 if matches_legacy_unit_name(&name) && matches_unit(&path) {
@@ -439,19 +456,33 @@ fn owned_by_profile(
                 }
             }
         }
+        for (name, dir) in crate::fsutil::entries(&fp_root) {
+            let pkg_matches = matches_legacy_unit_name(&name);
+            if dir.is_dir() && fingerprint_fresh(&dir, pkg_matches) {
+                return true;
+            }
+        }
     }
 
     let build = profile.join("build");
     if build.is_dir() {
-        for (_, pkg) in crate::fsutil::entries(&build) {
+        for (pkg_name, pkg) in crate::fsutil::entries(&build) {
+            let pkg_matches = normalize(pkg_name.as_bytes()) == crate_name;
             for (hash, unit) in crate::fsutil::entries(&pkg) {
-                if !crate::scan::is_hash(&hash) || !unit.join("fingerprint").is_dir() {
+                if !crate::scan::is_hash(&hash) {
+                    continue;
+                }
+                let fp_dir = unit.join("fingerprint");
+                if !fp_dir.is_dir() {
                     continue;
                 }
                 for (name, path) in crate::fsutil::entries(&unit.join("out")) {
                     if normalize(name.as_bytes()) == crate_name && matches_unit(&path) {
                         return true;
                     }
+                }
+                if fingerprint_fresh(&fp_dir, pkg_matches) {
+                    return true;
                 }
             }
         }
@@ -595,6 +626,21 @@ mod tests {
                 .started_from(&unit)
                 .is_none()
         );
+        // Even while the competing build is mid-link (unit executable temporarily
+        // overwritten with a different size), its fresh fingerprint directory
+        // still identifies `other` as owned by `build_b`.
+        let fp_b = build_b.join("debug/.fingerprint/app-fedcba9876543210");
+        fs::create_dir_all(&fp_b).unwrap();
+        fs::write(fp_b.join("bin-app"), "fp").unwrap();
+        fs::write(&other_unit, "mid-link-different-size").unwrap();
+        assert!(
+            Running::of(vec![process(9, &other)])
+                .started_from(&unit)
+                .is_none()
+        );
+        fs::remove_dir_all(&fp_b).unwrap();
+        fs::write(&other_unit, "same-bytes").unwrap();
+
         // Same-sized direct unit executable in another build directory does not match.
         let other_direct = build_b.join("debug/deps/app-0123456789abcdef");
         fs::write(&other_direct, "same-bytes").unwrap();
@@ -639,20 +685,29 @@ mod tests {
         );
 
         // A stale `target-dir` left behind before switching to `build.build-dir`
-        // (old `.rustc_info.json` and stale unit executable) must also stay
-        // protected when Cargo copies a fresh artifact into it.
+        // (old `.rustc_info.json`, stale fingerprint, and stale unit executable)
+        // must also stay protected when Cargo copies a fresh artifact into it.
         let stale_target = root.join("stale/target");
-        fs::create_dir_all(stale_target.join("debug/.fingerprint")).unwrap();
+        let stale_fp = stale_target.join("debug/.fingerprint/app-aaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&stale_fp).unwrap();
         fs::create_dir_all(stale_target.join("debug/deps")).unwrap();
         fs::write(stale_target.join(".rustc_info.json"), "{}").unwrap();
+        let stale_fp_file = stale_fp.join("bin-app");
+        fs::write(&stale_fp_file, "fp").unwrap();
         let stale_unit = stale_target.join("debug/deps/app-aaaaaaaaaaaaaaaa");
         fs::write(&stale_unit, "same-bytes").unwrap();
         let old = SystemTime::now() - Duration::from_secs(300);
-        fs::File::options()
-            .write(true)
-            .open(&stale_unit)
+        for p in [&stale_unit, &stale_fp_file] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        fs::File::open(&stale_fp)
             .unwrap()
-            .set_modified(old)
+            .set_times(fs::FileTimes::new().set_modified(old))
             .unwrap();
         let fresh_copy = stale_target.join("debug/app");
         fs::write(&fresh_copy, "same-bytes").unwrap();
