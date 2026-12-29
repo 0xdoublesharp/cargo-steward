@@ -217,28 +217,16 @@ fn the_wrapper_keeps_one_generation_of_objects() {
     assert!(ledger.contains(&*fx.project.to_string_lossy()), "{ledger}");
 }
 
-/// Whether the cargo under test clears each unit's output before compiling
-/// it, which ended the leak (rust-lang/cargo#17675, from 1.101 nightlies of
-/// 2026-11-04).
-fn cargo_clears_outputs() -> bool {
+/// Minor version of the cargo under test (`100` for `cargo 1.100.1`).
+fn cargo_minor() -> u32 {
     let cargo = std::env::var_os("STEWARD_TEST_CARGO").unwrap_or_else(|| env!("CARGO").into());
     let out = Command::new(cargo).arg("-V").output().unwrap();
-    // `cargo 1.101.0-nightly (111443f3d 2026-11-05)`
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut words = text.split_whitespace();
-    let version = words.nth(1).unwrap_or_default();
-    let minor: u32 = version
-        .split('.')
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace()
         .nth(1)
-        .and_then(|m| m.parse().ok())
-        .unwrap_or(0);
-    let date = text
-        .trim()
-        .trim_end_matches(')')
-        .rsplit(' ')
-        .next()
-        .unwrap_or("");
-    minor > 101 || (minor == 101 && (!version.contains("nightly") || date >= "2026-11-04"))
+        .and_then(|version| version.split('.').nth(1))
+        .and_then(|minor| minor.parse().ok())
+        .unwrap_or(0)
 }
 
 #[test]
@@ -246,13 +234,21 @@ fn gc_removes_an_existing_leak_without_forcing_rebuilds() {
     let fx = Fixture::new();
     fx.build(false);
     let generation = fx.objects();
+    assert!(generation > 0, "the fixture should keep debug objects");
     for n in 0..2 {
         fx.edit(n);
         fx.build(false);
     }
-    if cargo_clears_outputs() {
+    // Cargo 1.102+ clears unit output dirs before compiling (rust-lang/cargo#17675),
+    // except incremental `.dwo` files (rust-lang/cargo#17950), while 1.101
+    // reverted it (rust-lang/cargo#17925). Check empirically so backports and
+    // platform differences don't drift from version heuristics.
+    if fx.objects() == generation {
+        assert!(
+            cargo_minor() >= 101,
+            "Cargo < 1.101 should leak replaced objects when unwrapped"
+        );
         // Nothing leaks, so there's nothing for cleanup to find.
-        assert_eq!(fx.objects(), generation, "this cargo shouldn't leak");
         assert!(!fx.steward(&["gc"]).contains("stale object files"));
         return;
     }
@@ -271,23 +267,35 @@ fn gc_removes_an_existing_leak_without_forcing_rebuilds() {
 
 #[test]
 fn failed_compiles_pass_through_and_keep_their_objects() {
-    let fx = Fixture::new();
-    fx.build(true);
-    let before = fx.objects();
-    common::age_objects(&fx.target, "leakfx");
-    fs::write(
-        fx.project.join("src/m1.rs"),
-        "pub fn f(x: u64) -> u64 { x + }\n",
-    )
-    .unwrap();
-    let out = fx.cargo(&["build"], true);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("expected expression"), "{stderr}");
-    // The wrapper removes nothing after a failure. (Cargo 1.101 clears the
-    // unit's output itself before compiling.)
-    let expected = if cargo_clears_outputs() { 0 } else { before };
-    assert_eq!(fx.objects(), expected);
+    let fail_build = |wrapped: bool| -> (usize, usize) {
+        let fx = Fixture::new();
+        fx.build(wrapped);
+        let before = fx.objects();
+        assert!(before > 0, "the fixture should keep debug objects");
+        common::age_objects(&fx.target, "leakfx");
+        fs::write(
+            fx.project.join("src/m1.rs"),
+            "pub fn f(x: u64) -> u64 { x + }\n",
+        )
+        .unwrap();
+        let out = fx.cargo(&["build"], wrapped);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("expected expression"), "{stderr}");
+        (before, fx.objects())
+    };
+    let (before, after) = fail_build(true);
+    // The wrapper removes nothing after a failure. When Cargo itself cleared
+    // the unit's output before invoking rustc (for example macOS `.rcgu.o` on
+    // Cargo 1.102+), an unwrapped failed compile leaves the same count.
+    if after != before {
+        assert!(
+            cargo_minor() >= 101,
+            "wrapper removed objects after a failed compile ({before} -> {after})"
+        );
+        let (_, unwrapped_after) = fail_build(false);
+        assert_eq!(after, unwrapped_after);
+    }
 }
 
 #[test]

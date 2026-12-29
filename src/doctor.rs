@@ -457,7 +457,7 @@ fn check_projects(
             .strip_prefix("1.")
             .and_then(|rest| rest.split('.').next())
             .and_then(|m| m.parse::<u32>().ok())
-            .is_some_and(|minor| (88..=100).contains(&minor));
+            .is_some_and(|minor| (88..=101).contains(&minor));
         let list: Vec<String> = projects.iter().map(|p| p.display().to_string()).collect();
         out.say(
             if leaks { Level::Info } else { Level::Ok },
@@ -465,7 +465,7 @@ fn check_projects(
                 "{} project(s) pin {channel}{}:\n{}",
                 projects.len(),
                 if leaks {
-                    " (leaks without cargo-steward; fixed from 1.101)"
+                    " (leaks without cargo-steward; fixed from 1.102)"
                 } else {
                     ""
                 },

@@ -101,13 +101,14 @@ The Git hook seeds new worktrees; retirement requires the commands above.
 
 ## Why build directories keep growing
 
-- **Leaked debug objects.** With Rust 1.88 to 1.100, every incremental
+- **Leaked debug objects.** With Rust 1.88 to 1.101, every incremental
   rebuild on macOS (or anywhere with `split-debuginfo = "unpacked"`) writes
   a full new set of `*.rcgu.o` / `*.rcgu.dwo` files and never removes the old
   ones ([rust-lang/rust#161824]). Build directories grow by hundreds of
   gigabytes, and every rustc start slows down listing them
-  ([rust-lang/cargo#16665]). Cargo 1.101 removes them for its own builds
-  ([rust-lang/cargo#17675]).
+  ([rust-lang/cargo#16665]). Cargo 1.102 removes `.rcgu.o` objects for its
+  own builds ([rust-lang/cargo#17675]), while keeping `.dwo` files on ELF
+  until rustc stops referencing earlier sessions.
 - **No cleanup.** Cargo doesn't remove what a build directory no longer
   needs ([rust-lang/cargo#5026]), or a build directory whose workspace is
   gone ([rust-lang/cargo#13136]), and each worktree keeps its own full copy

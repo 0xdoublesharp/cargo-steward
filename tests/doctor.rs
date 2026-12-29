@@ -180,7 +180,7 @@ fn configured_machine_reports_each_finding() {
         &other.join("Cargo.toml"),
         "[package]\nname = \"q\"\n[profile.dev]\ndebug = \"line-tables-only\"\n",
     );
-    write(&other.join("rust-toolchain"), "1.101.0\n");
+    write(&other.join("rust-toolchain"), "1.102.0\n");
     let build = root.join("projects/p/target");
     build_dir(&build);
     fx.record(&[&project.join("crates/a"), &other], &build);
@@ -213,7 +213,7 @@ fn configured_machine_reports_each_finding() {
         r#"case "$1 $2" in
 "toolchain list") printf 'stable-aarch64-apple-darwin (active, default)\n1.95.0-aarch64-apple-darwin\n1.80.0-aarch64-apple-darwin\nnightly-aarch64-apple-darwin\nmine\n' ;;
 "override list") echo 'no overrides' ;;
-"run stable-aarch64-apple-darwin") echo 'rustc 1.101.0 (aaaaaaaaa 2026-12-20)' ;;
+"run stable-aarch64-apple-darwin") echo 'rustc 1.102.0 (aaaaaaaaa 2027-02-04)' ;;
 "run 1.95.0-aarch64-apple-darwin") echo 'rustc 1.95.0 (59807616e 2026-04-14)' ;;
 "run 1.80.0-aarch64-apple-darwin") echo 'rustc 1.80.0 (051478957 2024-07-21)' ;;
 *) exit 1 ;;
@@ -270,7 +270,7 @@ Cache size                           3 GiB\\nMax cache size                     
     // Toolchains
     assert!(
         out.contains(
-            "1 of 5 installed toolchains leave stale object files behind (Rust 1.88 to 1.100):\n     1.95.0-aarch64-apple-darwin"
+            "1 of 5 installed toolchains leave stale object files behind (Rust 1.88 to 1.101):\n     1.95.0-aarch64-apple-darwin"
         ),
         "{out}"
     );
@@ -291,7 +291,7 @@ Cache size                           3 GiB\\nMax cache size                     
         out.contains("1 project(s) pin 1.95.0 (leaks without cargo-steward"),
         "{out}"
     );
-    assert!(out.contains("1 project(s) pin 1.101.0:"), "{out}");
+    assert!(out.contains("1 project(s) pin 1.102.0:"), "{out}");
     assert!(
         out.contains(&format!(
             "{} sets build.rustc-wrapper",
@@ -601,7 +601,7 @@ fn toolchains_are_summed_before_any_project_has_built() {
         r#"case "$1 $2" in
 "toolchain list") printf 'stable-aarch64-apple-darwin (active, default)\nnightly-aarch64-apple-darwin\n' ;;
 "override list") echo 'no overrides' ;;
-"run stable-aarch64-apple-darwin") echo 'rustc 1.101.0 (aaaaaaaaa 2026-12-20)' ;;
+"run stable-aarch64-apple-darwin") echo 'rustc 1.102.0 (aaaaaaaaa 2027-02-04)' ;;
 *) exit 1 ;;
 esac"#,
     );

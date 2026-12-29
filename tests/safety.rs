@@ -446,9 +446,9 @@ impl Project {
     }
 }
 
-/// Whether the cargo under test leaves replaced objects behind: Cargo 1.101
-/// clears each unit's outputs before compiling it (rust-lang/cargo#17675),
-/// so nothing is left to keep.
+/// Whether the cargo under test leaves replaced objects behind: Cargo 1.102+
+/// clears each unit's `.rcgu.o` outputs before compiling it (rust-lang/cargo#17675),
+/// so nothing is left to keep on macOS.
 fn leaks(fx: &Fixture, project: &Project, generation: usize) -> bool {
     common::age_objects(&project.target, "graced");
     project.edit(100);

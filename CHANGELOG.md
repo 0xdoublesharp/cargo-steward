@@ -34,7 +34,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cost in `ci trim`'s dependency-aware eviction.
 - Fix `doctor` handling of `rust-toolchain.toml` files without a `channel`,
   empty uninstall hints for linked-only toolchains, symlinked scan roots and
-  `SCCACHE_DIR` aliases, and `skill` deduplication before `skills/` exists.
+  `SCCACHE_DIR` aliases, Rust 1.101 leak detection after upstream reverted
+  Cargo #17675 for 1.101, and `skill` deduplication before `skills/` exists.
+- Avoid treating a same-sized running binary in another Cargo build directory
+  as an uplifted copy of the current build unit during process-guard checks.
 - Avoid duplicate `--locked`/`--no-clean` flags, account for build flags and
   `$RUSTC`, and avoid pre-creating `CARGO_LLVM_COV_TARGET_DIR` before Cargo
   in `scripts/coverage.sh`.

@@ -5,7 +5,7 @@
 //! - holds one of `max-compiles` machine-wide slots while rustc runs
 //!   ([`slots`]);
 //! - removes the codegen-unit object files that this compile replaced
-//!   (rust-lang/rust#161824, fixed in Cargo 1.101 for its own layout);
+//!   (rust-lang/rust#161824, fixed in Cargo 1.102 for macOS `.rcgu.o` objects);
 //! - records the compile in the ledger, for workspace members;
 //! - records per-unit execution, queue time and direct-child resource costs;
 //! - starts a background cleanup when one is due.

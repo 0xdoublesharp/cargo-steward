@@ -16,6 +16,7 @@ use crate::fsutil::{self, human};
 pub struct RustcVersion {
     minor: u32,
     nightly: bool,
+    beta: bool,
     date: Option<String>,
 }
 
@@ -32,18 +33,24 @@ impl RustcVersion {
         Some(RustcVersion {
             minor,
             nightly: version.contains("nightly") || version.contains("dev"),
+            beta: version.contains("beta"),
             date,
         })
     }
 
     /// Whether this toolchain leaves stale object files behind on its own.
-    /// The leak arrived in 1.88; Cargo 1.101 removes each unit's previous
-    /// output before compiling it (rust-lang/cargo#17675, merged 2026-11-03).
+    /// The leak arrived in 1.88. Cargo #17675 cleared each unit's output
+    /// before compiling it from 1.101 nightlies of 2026-11-04, was reverted
+    /// on the 1.101 release branch on 2026-12-16 (rust-lang/cargo#17925),
+    /// and ships in Cargo 1.102 for `.rcgu.o` objects (`.dwo` files on ELF
+    /// remain preserved until rust-lang/rust#167153 is fixed).
     pub fn leaks(&self) -> bool {
         match self.minor {
             ..88 => false,
             88..=100 => true,
             101 if self.nightly => self.date.as_deref().is_none_or(|d| d < "2026-11-04"),
+            101 if self.beta => self.date.as_deref().is_none_or(|d| d >= "2026-12-16"),
+            101 => true,
             _ => false,
         }
     }
@@ -255,7 +262,7 @@ pub fn report(
         out.say(
             Level::Info,
             format!(
-                "{} of {} installed toolchains leave stale object files behind (Rust 1.88 to 1.100):\n{}\n\
+                "{} of {} installed toolchains leave stale object files behind (Rust 1.88 to 1.101):\n{}\n\
                  cargo-steward's wrapper removes them as builds run.",
                 leaking.len(),
                 probe.installed.len(),
@@ -345,8 +352,12 @@ mod tests {
         assert!(v("rustc 1.100.0-beta.12 (b0aaa0fca 2026-11-06)").leaks());
         assert!(v("rustc 1.101.0-nightly (1a2b3c4d5 2026-10-30)").leaks());
         assert!(!v("rustc 1.101.0-nightly (c980177d8 2026-11-06)").leaks());
-        assert!(!v("rustc 1.101.0 (aaaaaaaaa 2026-12-20)").leaks());
-        assert!(!v("rustc 1.102.0-nightly (bbbbbbbbb 2026-11-20)").leaks());
+        assert!(!v("rustc 1.101.0-beta.4 (0377038f9 2026-11-25)").leaks());
+        assert!(v("rustc 1.101.0-beta.8 (aaaaaaaaa 2026-12-17)").leaks());
+        assert!(v("rustc 1.101.0 (aaaaaaaaa 2026-12-24)").leaks());
+        assert!(!v("rustc 1.102.0-beta.3 (1b0df7e23 2026-12-26)").leaks());
+        assert!(!v("rustc 1.102.0 (aaaaaaaaa 2027-02-04)").leaks());
+        assert!(!v("rustc 1.103.0-nightly (69d1f356e 2026-12-27)").leaks());
     }
 
     #[test]

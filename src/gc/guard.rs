@@ -211,6 +211,8 @@ pub struct UnitExe {
     /// The output directory's resolved path, where it differs; found when
     /// first needed.
     resolved: OnceCell<Option<PathBuf>>,
+    /// The build directory holding `path`, resolved, if `path` is inside one.
+    build_root: OnceCell<Option<PathBuf>>,
     /// The crate name the unit's name starts with: what an uplifted copy is
     /// named, with `-` for `_`.
     crate_name: String,
@@ -236,6 +238,7 @@ impl UnitExe {
         let mut exe = UnitExe {
             path: dir.join(unit),
             resolved: OnceCell::new(),
+            build_root: OnceCell::new(),
             crate_name: normalize(crate_name.as_bytes()),
             seen: Vec::new(),
         };
@@ -313,8 +316,35 @@ impl UnitExe {
         };
         let same_file = |id: &FileId| id.dev == meta.dev() && id.ino == meta.ino();
         let same_size = |id: &FileId| meta.is_file() && id.len == meta.len();
-        self.seen.iter().any(|id| same_file(id) || same_size(id))
+        if self.seen.iter().any(same_file) {
+            return true;
+        }
+        if !self.seen.iter().any(same_size) {
+            return false;
+        }
+        // A non-hardlinked copy of the same size inside another Cargo build
+        // directory belongs to that build directory (for example, another
+        // worktree of the same crate), not this unit.
+        if let (Some(ours), Some(theirs)) = (
+            self.build_root(),
+            process.exe.parent().and_then(canonical_build_root),
+        ) && ours != theirs
+        {
+            return false;
+        }
+        true
     }
+
+    fn build_root(&self) -> Option<&Path> {
+        self.build_root
+            .get_or_init(|| self.path.parent().and_then(canonical_build_root))
+            .as_deref()
+    }
+}
+
+fn canonical_build_root(dir: &Path) -> Option<PathBuf> {
+    let root = crate::scan::find_root(dir)?;
+    Some(root.canonicalize().unwrap_or(root))
 }
 
 /// A name with `-` read as `_`, as cargo turns target names into crate
@@ -421,6 +451,67 @@ mod tests {
         assert!(!found(&sibling));
         // A process listing that found nothing.
         assert!(Running::of(Vec::new()).started_from(&unit).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_same_sized_binary_in_another_build_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let build_a = root.join("wt-a/target");
+        let build_b = root.join("wt-b/target");
+        fs::create_dir_all(build_a.join("debug/deps")).unwrap();
+        fs::create_dir_all(build_b.join("debug")).unwrap();
+        fs::write(build_a.join(".rustc_info.json"), "{}").unwrap();
+        fs::write(build_b.join(".rustc_info.json"), "{}").unwrap();
+
+        let exe_a = build_a.join("debug/deps/app-0123456789abcdef");
+        fs::write(&exe_a, "same-bytes").unwrap();
+        let unit = UnitExe::new(&build_a.join("debug/deps"), "app-0123456789abcdef");
+
+        // Same-sized copy in another worktree's build directory does not match.
+        let other = build_b.join("debug/app");
+        fs::write(&other, "same-bytes").unwrap();
+        assert!(
+            Running::of(vec![process(9, &other)])
+                .started_from(&unit)
+                .is_none()
+        );
+
+        // Uplifted copy in the same build directory still matches, even via a symlink.
+        let uplifted = build_a.join("debug/app");
+        fs::write(&uplifted, "same-bytes").unwrap();
+        assert!(
+            Running::of(vec![process(9, &uplifted)])
+                .started_from(&unit)
+                .is_some()
+        );
+        let link = root.join("target-link");
+        std::os::unix::fs::symlink(&build_a, &link).unwrap();
+        let via_link = UnitExe::new(&link.join("debug/deps"), "app-0123456789abcdef");
+        assert!(
+            Running::of(vec![process(9, &uplifted)])
+                .started_from(&via_link)
+                .is_some()
+        );
+
+        // Hard link matches regardless of directory, and copies outside any
+        // build directory (such as `cargo install`) still match by size.
+        fs::remove_file(&other).unwrap();
+        fs::hard_link(&exe_a, &other).unwrap();
+        assert!(
+            Running::of(vec![process(9, &other)])
+                .started_from(&unit)
+                .is_some()
+        );
+        let installed = root.join("bin/app");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, "same-bytes").unwrap();
+        assert!(
+            Running::of(vec![process(9, &installed)])
+                .started_from(&unit)
+                .is_some()
+        );
     }
 
     #[test]
